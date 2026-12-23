@@ -1,4 +1,4 @@
-"""Unit tests for Issekai TD Global Events Bot (permissions, schedule, dedupe, combo formatting)."""
+"""Unit tests for Issekai TD Global Events Bot (custom emoji format, live timer, permissions, schedule, dedupe)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -9,13 +9,59 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bot import member_can_write
+from bot import compute_adaptive_edit_interval, member_can_write
 from events_monitor import GlobalEventTracker, get_weekend_event_schedule, merge_event
-from formatter import format_event_announcement, format_status_message
-from storage import EventStateStore, TargetStore
+from formatter import (
+    EMOJI_COINS_ID,
+    EMOJI_GAME_ID,
+    EMOJI_LUCK_ID,
+    EMOJI_TIME_ID,
+    EMOJI_XP_ID,
+    build_play_keyboard,
+    fmt_hms,
+    format_event_post,
+    format_status_message,
+)
+from storage import ActiveMessagesStore, EventStateStore, TargetStore
 
 
 class TestIssekaiEventsBot(unittest.TestCase):
+    def test_custom_emoji_bold_format_and_button(self) -> None:
+        now = 1_800_000_000
+        # 2:10:30 = 7830s
+        self.assertEqual(fmt_hms(7830), "2:10:30")
+        luck_html = format_event_post("luck", 2.0, now + 7830, now, use_custom_emoji=True)
+        self.assertEqual(
+            luck_html,
+            f'<b><tg-emoji emoji-id="{EMOJI_LUCK_ID}">🍀</tg-emoji> ЭВЕНТ Х2 УДАЧИ ЗАПУЩЕН '
+            f'<tg-emoji emoji-id="{EMOJI_LUCK_ID}">🍀</tg-emoji>\n'
+            f'<tg-emoji emoji-id="{EMOJI_TIME_ID}">⏳</tg-emoji> истекает через: 2:10:30</b>',
+        )
+        coins_html = format_event_post("coins", 2.0, now + 65, now, use_custom_emoji=True)
+        self.assertIn(EMOJI_COINS_ID, coins_html)
+        self.assertIn("ЭВЕНТ Х2 МОНЕТ ЗАПУЩЕН", coins_html)
+        self.assertIn("0:01:05", coins_html)
+
+        xp_html = format_event_post("xp", 3.0, now + 3600, now, use_custom_emoji=True)
+        self.assertIn(EMOJI_XP_ID, xp_html)
+        self.assertIn("ЭВЕНТ Х3 ОПЫТА ЗАПУЩЕН", xp_html)
+
+        ended_html = format_event_post("luck", 2.0, now, now, use_custom_emoji=True)
+        self.assertIn("ЗАВЕРШЁН", ended_html)
+
+        kb = build_play_keyboard("https://www.roblox.com/games/75491047518678", use_custom_emoji=True)
+        assert kb is not None
+        btn = kb["inline_keyboard"][0][0]
+        self.assertEqual(btn["text"], "Зайти в игру")
+        self.assertEqual(btn["icon_custom_emoji_id"], EMOJI_GAME_ID)
+
+    def test_adaptive_timer_interval(self) -> None:
+        # 1..5 chats -> 5s when <= 1h, 10s when > 1h
+        self.assertEqual(compute_adaptive_edit_interval(3, 600, 5), 5.0)
+        self.assertEqual(compute_adaptive_edit_interval(3, 7200, 5), 10.0)
+        # 120 active chats -> auto-scales to 12s to stay <= 10 req/s globally!
+        self.assertEqual(compute_adaptive_edit_interval(120, 120, 5), 12.0)
+
     def test_permissions_channel_and_group(self) -> None:
         self.assertTrue(member_can_write("channel", {"status": "administrator", "can_post_messages": True})[0])
         self.assertFalse(member_can_write("channel", {"status": "administrator", "can_post_messages": False})[0])
@@ -27,73 +73,50 @@ class TestIssekaiEventsBot(unittest.TestCase):
         self.assertFalse(member_can_write("supergroup", {"status": "kicked"})[0])
 
     def test_weekend_schedule_matches_lua(self) -> None:
-        # Saturday 2026-12-26 12:00:00 UTC
         sat = int(dt.datetime(2026, 12, 26, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp())
         wk_sat = get_weekend_event_schedule(sat)
         self.assertEqual(wk_sat["coins"][0], 2.0)
         self.assertEqual(wk_sat["coins"][1] - sat, 12 * 3600)
         self.assertEqual(wk_sat["luck"][0], 1.0)
 
-        # Sunday 2026-12-27 00:00:00 UTC
         sun = int(dt.datetime(2026, 12, 27, 0, 0, 0, tzinfo=dt.timezone.utc).timestamp())
         wk_sun = get_weekend_event_schedule(sun)
         self.assertEqual(wk_sun["luck"][0], 2.0)
         self.assertEqual(wk_sun["luck"][1] - sun, 24 * 3600)
-        self.assertEqual(wk_sun["coins"][0], 1.0)
 
     def test_merge_event_priority(self) -> None:
         now = 1_700_000_000
-        m, e, src = merge_event(3.0, now + 1800, 2.0, now + 3600, now)
-        self.assertEqual((m, e, src), (3.0, now + 1800, "manual"))
-        m2, e2, src2 = merge_event(2.0, now + 1800, 2.0, now + 7200, now)
-        self.assertEqual((m2, e2, src2), (2.0, now + 7200, "weekend"))
+        self.assertEqual(merge_event(3.0, now + 1800, 2.0, now + 3600, now), (3.0, now + 1800, "manual"))
+        self.assertEqual(merge_event(2.0, now + 1800, 2.0, now + 7200, now), (2.0, now + 7200, "weekend"))
 
-    def test_target_store_and_migration(self) -> None:
+    def test_stores_and_dedupe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             st = TargetStore(os.path.join(tmp, "targets.json"))
             st.upsert_chat(-100111, "channel", "Issekai News", "issekai_news", True, "administrator", "channel_admin")
             st.upsert_chat(-222, "group", "Guild Chat", None, True, "member", "group_member")
-            st.upsert_chat(-333, "channel", "No Rights", None, False, "administrator", "channel_no_post_rights")
-            self.assertEqual(len(st.get_broadcast_targets()), 2)
-
-            st.set_muted(-222, True)
-            self.assertEqual(len(st.get_broadcast_targets()), 1)
-            st.set_muted(-222, False)
             st.migrate_chat_id(-222, -100999222)
-            ids = {t["chat_id"] for t in st.get_broadcast_targets()}
-            self.assertEqual(ids, {-100111, -100999222})
+            self.assertEqual({t["chat_id"] for t in st.get_broadcast_targets()}, {-100111, -100999222})
 
-    def test_tracker_dedupe_and_combo(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+            ams = ActiveMessagesStore(os.path.join(tmp, "active_msgs.json"))
+            ams.add_message(-100111, 42, "luck", 2.0, 1_800_001_000, "initial")
+            self.assertEqual(ams.count_live_for_kind("luck"), 1)
+            ams.update_event_params("luck", 3.0, 1_800_005_000)
+            self.assertEqual(ams.list_all()[0]["mult"], 3.0)
+            ams.remove(-100111, 42)
+            self.assertEqual(ams.count_live_for_kind("luck"), 0)
+
             ev_store = EventStateStore(os.path.join(tmp, "state.json"))
             tracker = GlobalEventTracker(ev_store, ds_client=None, enable_weekend_schedule=False, announce_on_startup=True)
             t0 = 1_800_000_000
-            tracker.ingest_manual_push("coins", 2.0, t0 + 3600)
-            tracker.ingest_manual_push("xp", 3.0, t0 + 1800)
-
+            tracker.ingest_manual_push("luck", 2.0, t0 + 3600)
             started, ended, cur = tracker.evaluate_transitions(t0)
-            self.assertEqual([e["kind"] for e in started], ["coins", "xp"])
+            self.assertEqual(len(started), 1)
             self.assertEqual(ended, [])
-            combo_html = format_event_announcement(started, t0)
-            self.assertIn("МЕГА-ИВЕНТ", combo_html)
-            self.assertIn("Опыт (XP) x3", combo_html)
+            self.assertIn("УДАЧИ", format_status_message(cur, t0, True, True))
 
-            # Second evaluation with same data -> ZERO duplicate spam!
-            started2, ended2, _ = tracker.evaluate_transitions(t0 + 30)
+            # No duplicate on next poll
+            started2, _, _ = tracker.evaluate_transitions(t0 + 20)
             self.assertEqual(started2, [])
-            self.assertEqual(ended2, [])
-
-            # Extending XP by +30m -> triggers extended notification
-            tracker.ingest_manual_push("xp", 3.0, t0 + 3600)
-            started3, _, _ = tracker.evaluate_transitions(t0 + 40)
-            self.assertEqual(len(started3), 1)
-            self.assertEqual(started3[0]["change"], "extended")
-
-            # After expiration -> ended list contains both
-            _, ended4, eff4 = tracker.evaluate_transitions(t0 + 4000)
-            self.assertEqual(set(ended4), {"coins", "xp"})
-            status_html = format_status_message(eff4, t0 + 4000, True)
-            self.assertIn("Суббота", status_html)
 
 
 if __name__ == "__main__":

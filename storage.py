@@ -1,4 +1,4 @@
-"""Thread-safe atomic JSON persistence for chat targets and event deduplication state."""
+"""Thread-safe atomic JSON persistence for chat targets, event state, and live timer messages."""
 from __future__ import annotations
 
 import json
@@ -169,3 +169,99 @@ class EventStateStore:
     def snapshot(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:
             return {k: dict(v) for k, v in self._events.items()}
+
+
+class ActiveMessagesStore:
+    """Tracks live countdown posts (chat_id + message_id) across restarts so timers keep ticking cleanly."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        raw = read_json_safe(path, {"messages": {}})
+        msgs = raw.get("messages") if isinstance(raw, dict) else {}
+        self._msgs: Dict[str, Dict[str, Any]] = msgs if isinstance(msgs, dict) else {}
+
+    @staticmethod
+    def _key(chat_id: int, message_id: int) -> str:
+        return f"{chat_id}:{message_id}"
+
+    def _save_unlocked(self) -> None:
+        write_atomic_json(self.path, {"messages": self._msgs})
+
+    def add_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        kind: str,
+        mult: float,
+        end_time: int,
+        last_text: str,
+        is_test: bool = False,
+    ) -> None:
+        k = self._key(chat_id, message_id)
+        now = time.time()
+        with self._lock:
+            self._msgs[k] = {
+                "chat_id": int(chat_id),
+                "message_id": int(message_id),
+                "kind": kind,
+                "mult": float(mult),
+                "end_time": int(end_time),
+                "last_text": last_text,
+                "last_edit_at": now,
+                "next_edit_at": now + 5.0,
+                "is_test": bool(is_test),
+            }
+            self._save_unlocked()
+
+    def update_event_params(self, kind: str, mult: float, end_time: int) -> int:
+        """Updates mult/end_time on all live non-test messages of a given event kind (extension/upgrade/stop)."""
+        updated = 0
+        now = time.time()
+        with self._lock:
+            for rec in self._msgs.values():
+                if rec.get("kind") == kind and not rec.get("is_test"):
+                    rec["mult"] = float(mult)
+                    rec["end_time"] = int(end_time)
+                    rec["next_edit_at"] = now  # trigger immediate refresh
+                    updated += 1
+            if updated:
+                self._save_unlocked()
+        return updated
+
+    def count_live_for_kind(self, kind: str) -> int:
+        with self._lock:
+            return sum(
+                1 for rec in self._msgs.values()
+                if rec.get("kind") == kind and not rec.get("is_test")
+            )
+
+    def list_all(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(v) for v in self._msgs.values()]
+
+    def mark_edited(self, chat_id: int, message_id: int, new_text: str, next_edit_at: float) -> None:
+        k = self._key(chat_id, message_id)
+        with self._lock:
+            rec = self._msgs.get(k)
+            if not rec:
+                return
+            rec["last_text"] = new_text
+            rec["last_edit_at"] = time.time()
+            rec["next_edit_at"] = float(next_edit_at)
+            # No disk flush required on every 5-sec tick; persisted on add/remove/param change
+
+    def defer_edit(self, chat_id: int, message_id: int, next_edit_at: float) -> None:
+        k = self._key(chat_id, message_id)
+        with self._lock:
+            rec = self._msgs.get(k)
+            if not rec:
+                return
+            rec["next_edit_at"] = float(next_edit_at)
+
+    def remove(self, chat_id: int, message_id: int) -> None:
+        k = self._key(chat_id, message_id)
+        with self._lock:
+            if k in self._msgs:
+                del self._msgs[k]
+                self._save_unlocked()

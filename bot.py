@@ -1,20 +1,15 @@
-"""Issekai Tower Defense — Global Events Telegram Broadcaster Bot.
+"""Issekai Tower Defense — Global Events Telegram Broadcaster Bot with Live Countdown Timer.
 
-Automatically posts Global Event notifications (Coins / Luck / XP) to EVERY
-Telegram group, supergroup, and channel (ТГК) where the bot has permission to write.
-
-Features:
-- Auto-discovers groups & channels via `my_chat_member`, `channel_post`, `message`, and `EXTRA_CHAT_IDS`.
-- Polls Roblox Open Cloud DataStore `IssekaiTD_GlobalEvents_v1` (CoinBoostEvent, LuckBoostEvent, XpBoostEvent).
-- Built-in 1:1 UTC+0 Weekend Auto-Schedule (Sat = x2 Coins, Sun = x2 Luck) matching InventoryServer.lua.
-- Combo-grouping if 2-3 events start together + atomic state persistence (zero duplicate spam on restart).
-- Optional HTTP Push Webhook (`POST /api/event`) + `/health` endpoint for Bothost / VPS hosting.
+Automatically posts compact bold Global Event notifications (Luck / Coins / XP) with custom
+Telegram emojis and a live self-updating countdown timer (`editMessageText`) to EVERY
+Telegram group, supergroup, and channel (ТГК) where the bot has write permissions.
 """
 from __future__ import annotations
 
 import html
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -35,17 +30,17 @@ from events_monitor import GlobalEventTracker, RobloxDataStoreClient
 from formatter import (
     EVENT_META,
     build_play_keyboard,
-    format_event_announcement,
-    format_event_ended,
+    format_event_post,
     format_status_message,
 )
-from storage import EventStateStore, TargetStore
+from storage import ActiveMessagesStore, EventStateStore, TargetStore
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DATA_DIR = os.path.join(BASE_DIR, "data")
 TARGETS_PATH = os.path.join(DATA_DIR, "targets.json")
 STATE_PATH = os.path.join(DATA_DIR, "event_state.json")
+ACTIVE_MSGS_PATH = os.path.join(DATA_DIR, "active_messages.json")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -88,9 +83,10 @@ def load_config() -> Dict[str, Any]:
         "roblox_datastore_name": "IssekaiTD_GlobalEvents_v1",
         "game_url": "https://www.roblox.com/games/75491047518678",
         "poll_interval_sec": 15,
+        "timer_min_interval_sec": 5,
+        "use_custom_emoji": True,
         "admin_user_ids": [],
         "extra_chat_ids": [],
-        "notify_event_end": False,
         "announce_on_startup": True,
         "enable_weekend_schedule": True,
         "push_token": "",
@@ -124,6 +120,11 @@ def load_config() -> Dict[str, Any]:
             cfg["poll_interval_sec"] = max(10, int(os.environ["POLL_INTERVAL_SEC"]))
         except ValueError:
             pass
+    if os.environ.get("TIMER_MIN_INTERVAL_SEC"):
+        try:
+            cfg["timer_min_interval_sec"] = max(4, int(os.environ["TIMER_MIN_INTERVAL_SEC"]))
+        except ValueError:
+            pass
     if os.environ.get("PORT"):
         try:
             cfg["port"] = int(os.environ["PORT"])
@@ -139,20 +140,15 @@ def load_config() -> Dict[str, Any]:
     else:
         cfg["extra_chat_ids"] = _parse_csv_list(cfg.get("extra_chat_ids"))
 
-    if "NOTIFY_EVENT_END" in os.environ:
-        cfg["notify_event_end"] = _parse_bool(os.environ["NOTIFY_EVENT_END"], False)
-    else:
-        cfg["notify_event_end"] = _parse_bool(cfg.get("notify_event_end"), False)
-
-    if "ANNOUNCE_ON_STARTUP" in os.environ:
-        cfg["announce_on_startup"] = _parse_bool(os.environ["ANNOUNCE_ON_STARTUP"], True)
-    else:
-        cfg["announce_on_startup"] = _parse_bool(cfg.get("announce_on_startup"), True)
-
-    if "ENABLE_WEEKEND_SCHEDULE" in os.environ:
-        cfg["enable_weekend_schedule"] = _parse_bool(os.environ["ENABLE_WEEKEND_SCHEDULE"], True)
-    else:
-        cfg["enable_weekend_schedule"] = _parse_bool(cfg.get("enable_weekend_schedule"), True)
+    for env_b, cfg_b, default_b in (
+        ("USE_CUSTOM_EMOJI", "use_custom_emoji", True),
+        ("ANNOUNCE_ON_STARTUP", "announce_on_startup", True),
+        ("ENABLE_WEEKEND_SCHEDULE", "enable_weekend_schedule", True),
+    ):
+        if env_b in os.environ:
+            cfg[cfg_b] = _parse_bool(os.environ[env_b], default_b)
+        else:
+            cfg[cfg_b] = _parse_bool(cfg.get(cfg_b), default_b)
 
     return cfg
 
@@ -162,7 +158,6 @@ def member_can_write(chat_type: str, member: Dict[str, Any]) -> Tuple[bool, str]
     status = str(member.get("status", ""))
     if chat_type == "channel":
         if status == "administrator":
-            # In channels, admins can post unless can_post_messages is explicitly False
             can_post = member.get("can_post_messages", True)
             if can_post:
                 return True, "channel_admin"
@@ -181,15 +176,55 @@ def member_can_write(chat_type: str, member: Dict[str, Any]) -> Tuple[bool, str]
     return False, f"unsupported_type_{chat_type}"
 
 
-class TelegramClient:
-    """Lightweight resilient Telegram Bot API wrapper using requests."""
+def compute_adaptive_edit_interval(active_msg_count: int, remaining_sec: int, min_interval: int = 5) -> float:
+    """Computes the fastest safe editMessageText interval without hitting Telegram 429 flood limits:
+    - Telegram per-chat edit limit is ~20 edits/min (1 edit every 3s), global limit is 30 req/s.
+    - Keeps per-chat edits <= 12/min (every 5s) and global edits <= 10/s even with 100+ groups/channels!
+    """
+    base = max(4, int(min_interval))
+    if remaining_sec > 3600:
+        # >1 hour left: 10s ticks feel super smooth while cutting API load in half
+        per_chat = max(base, 10)
+    elif remaining_sec > 300:
+        # 5 min .. 1 hour left: 5s ticks
+        per_chat = max(base, 5)
+    else:
+        # Final 5 minutes: fastest safe interval (5s default, 4s min)
+        per_chat = base
 
-    def __init__(self, token: str) -> None:
+    # Global throughput guard: keep <= 10 edits/sec across ALL active messages
+    global_guard = math.ceil(max(1, active_msg_count) / 10.0)
+    return float(max(per_chat, global_guard))
+
+
+def _is_custom_emoji_error(res: Dict[str, Any]) -> bool:
+    if int(res.get("error_code") or 0) != 400:
+        return False
+    low = str(res.get("description") or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "custom emoji",
+            "emoji_id",
+            "tg-emoji",
+            "icon_custom_emoji",
+            "button_icon",
+            "document_invalid",
+        )
+    )
+
+
+class TelegramClient:
+    """Lightweight resilient Telegram Bot API wrapper with automatic custom-emoji fallback."""
+
+    def __init__(self, token: str, use_custom_emoji: bool = True) -> None:
         self.token = token.strip()
         self.base_url = f"https://api.telegram.org/bot{self.token}"
         self._session = requests.Session()
         self.bot_id: Optional[int] = None
         self.bot_username: str = ""
+        self.custom_emoji_text_ok: bool = bool(use_custom_emoji)
+        self.custom_emoji_btn_ok: bool = bool(use_custom_emoji)
 
     def call(
         self, method: str, payload: Optional[Dict[str, Any]] = None, timeout: int = 30
@@ -238,6 +273,8 @@ class TelegramClient:
         text: str,
         reply_markup: Optional[Dict[str, Any]] = None,
         disable_preview: bool = True,
+        fallback_text: Optional[str] = None,
+        fallback_markup: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -255,19 +292,53 @@ class TelegramClient:
             code = int(res.get("error_code") or 0)
             if code == 429:
                 retry_after = int(((res.get("parameters") or {}).get("retry_after")) or 2)
-                log.warning("Telegram 429 on chat %s, sleeping %ss (attempt %s)", chat_id, retry_after, attempt + 1)
+                log.warning("Telegram 429 on sendMessage chat %s, sleeping %ss", chat_id, retry_after)
                 time.sleep(min(retry_after + 0.5, 30.0))
                 continue
+            if _is_custom_emoji_error(res):
+                # Seamlessly fall back to standard emoji if bot lacks Fragment/Premium custom-emoji rights
+                changed = False
+                if fallback_markup is not None and payload.get("reply_markup") != fallback_markup:
+                    self.custom_emoji_btn_ok = False
+                    payload["reply_markup"] = fallback_markup
+                    changed = True
+                if fallback_text is not None and payload.get("text") != fallback_text:
+                    self.custom_emoji_text_ok = False
+                    payload["text"] = fallback_text
+                    changed = True
+                if changed:
+                    log.warning("Custom emoji rejected by Telegram (%s); auto-falling back to standard emoji.", res.get("description"))
+                    continue
             return res
         return {"ok": False, "error_code": 429, "description": "Rate limit exceeded"}
+
+    def edit_html(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        disable_preview: bool = True,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": disable_preview,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self.call("editMessageText", payload, timeout=15)
 
 
 class EventBroadcasterBot:
     def __init__(self, cfg: Dict[str, Any]) -> None:
         self.cfg = cfg
-        self.tg = TelegramClient(cfg["bot_token"])
+        self.tg = TelegramClient(cfg["bot_token"], use_custom_emoji=bool(cfg.get("use_custom_emoji", True)))
         self.targets = TargetStore(TARGETS_PATH)
         self.state_store = EventStateStore(STATE_PATH)
+        self.active_msgs = ActiveMessagesStore(ACTIVE_MSGS_PATH)
         self.ds_client = RobloxDataStoreClient(
             api_key=cfg["roblox_api_key"],
             universe_id=cfg["roblox_universe_id"],
@@ -281,16 +352,12 @@ class EventBroadcasterBot:
         )
         self.admin_ids = set(cfg.get("admin_user_ids") or [])
         self.game_url = str(cfg.get("game_url") or "")
-        self.notify_event_end = bool(cfg.get("notify_event_end", False))
+        self.timer_min_interval = max(4, int(cfg.get("timer_min_interval_sec") or 5))
         self._stop = threading.Event()
         self._broadcast_lock = threading.Lock()
 
     def is_admin_user(self, user_id: Optional[int]) -> bool:
-        if user_id is None:
-            return False
-        if not self.admin_ids:
-            return False
-        return int(user_id) in self.admin_ids
+        return user_id is not None and bool(self.admin_ids) and int(user_id) in self.admin_ids
 
     def is_chat_admin(self, chat_id: int, user_id: Optional[int]) -> bool:
         if user_id is None:
@@ -303,7 +370,6 @@ class EventBroadcasterBot:
         return False
 
     def verify_and_register_chat(self, chat_ref: Any) -> Optional[Dict[str, Any]]:
-        """Resolves a chat ID or @username, checks bot permissions via getChatMember, and updates TargetStore."""
         if not self.tg.bot_id:
             return None
         chat_res = self.tg.call("getChat", {"chat_id": chat_ref}, timeout=12)
@@ -341,7 +407,6 @@ class EventBroadcasterBot:
         return rec
 
     def sync_all_known_chats(self) -> None:
-        # 1. Extra chat IDs / @usernames from env/config
         for ref in self.cfg.get("extra_chat_ids") or []:
             parsed_ref: Any = ref
             try:
@@ -351,14 +416,47 @@ class EventBroadcasterBot:
             self.verify_and_register_chat(parsed_ref)
             time.sleep(0.05)
 
-        # 2. Re-verify already saved chats so permissions stay 100% accurate
         for rec in self.targets.list_all():
             self.verify_and_register_chat(int(rec["chat_id"]))
             time.sleep(0.05)
 
-    def broadcast_html(self, text: str, include_play_btn: bool = True) -> Tuple[int, int]:
-        """Broadcasts an HTML message to EVERY enabled group, supergroup, and channel (ТГК)."""
-        markup = build_play_keyboard(self.game_url) if include_play_btn else None
+    def _send_event_to_chat(
+        self,
+        chat_id: int,
+        kind: str,
+        mult: float,
+        end_time: int,
+        now_ts: int,
+        is_test: bool = False,
+    ) -> Dict[str, Any]:
+        text = format_event_post(kind, mult, end_time, now_ts, use_custom_emoji=self.tg.custom_emoji_text_ok)
+        fb_text = format_event_post(kind, mult, end_time, now_ts, use_custom_emoji=False)
+        markup = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok)
+        fb_markup = build_play_keyboard(self.game_url, use_custom_emoji=False)
+
+        res = self.tg.send_html(
+            chat_id,
+            text,
+            reply_markup=markup,
+            fallback_text=fb_text,
+            fallback_markup=fb_markup,
+        )
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            msg_id = int(res["result"]["message_id"])
+            actual_text = format_event_post(kind, mult, end_time, now_ts, use_custom_emoji=self.tg.custom_emoji_text_ok)
+            self.active_msgs.add_message(
+                chat_id=chat_id,
+                message_id=msg_id,
+                kind=kind,
+                mult=mult,
+                end_time=end_time,
+                last_text=actual_text,
+                is_test=is_test,
+            )
+        return res
+
+    def broadcast_event(self, kind: str, mult: float, end_time: int, now_ts: int, is_test: bool = False) -> Tuple[int, int]:
+        """Broadcasts a live countdown event post to EVERY enabled group, supergroup, and channel (ТГК)."""
         sent_ok = 0
         failed = 0
         with self._broadcast_lock:
@@ -366,10 +464,10 @@ class EventBroadcasterBot:
             if not targets:
                 log.info("Broadcast skipped: no connected groups/channels yet.")
                 return 0, 0
-            log.info("Broadcasting to %d target(s)...", len(targets))
+            log.info("Broadcasting %s x%g to %d target(s)...", kind, mult, len(targets))
             for t in targets:
                 cid = int(t["chat_id"])
-                res = self.tg.send_html(cid, text, reply_markup=markup)
+                res = self._send_event_to_chat(cid, kind, mult, end_time, now_ts, is_test=is_test)
                 if res.get("ok"):
                     sent_ok += 1
                 else:
@@ -379,7 +477,7 @@ class EventBroadcasterBot:
                         new_cid = int(migrated_to)
                         log.info("Chat %s migrated to supergroup %s; retrying send", cid, new_cid)
                         self.targets.migrate_chat_id(cid, new_cid)
-                        retry = self.tg.send_html(new_cid, text, reply_markup=markup)
+                        retry = self._send_event_to_chat(new_cid, kind, mult, end_time, now_ts, is_test=is_test)
                         if retry.get("ok"):
                             sent_ok += 1
                             time.sleep(0.06)
@@ -404,7 +502,7 @@ class EventBroadcasterBot:
                     ):
                         self.targets.mark_unavailable(cid, desc[:120])
                 time.sleep(0.06)
-        log.info("Broadcast finished: ok=%d, failed=%d", sent_ok, failed)
+        log.info("Broadcast finished (%s): ok=%d, failed=%d", kind, sent_ok, failed)
         return sent_ok, failed
 
     def handle_my_chat_member(self, upd: Dict[str, Any]) -> None:
@@ -435,16 +533,14 @@ class EventBroadcasterBot:
             can_write,
             reason,
         )
-        # In groups/supergroups, send a short friendly greeting when freshly added with write permission
         old_status = str((upd.get("old_chat_member") or {}).get("status", ""))
         if ctype in ("group", "supergroup") and can_write and old_status in ("left", "kicked", ""):
             self.tg.send_html(
                 cid,
-                "✅ <b>Бот глобальных ивентов Issekai Tower Defense подключён!</b>\n\n"
-                "Я буду автоматически сообщать в этот чат о старте глобальных бустов:\n"
-                "🪙 <b>Монеты</b>  •  🍀 <b>Удача</b>  •  ⚡ <b>Опыт</b>\n\n"
-                "Команды: /status — текущие ивенты, /mute — отключить уведомления.",
-                reply_markup=build_play_keyboard(self.game_url),
+                "<b>✅ Бот глобальных эвентов Issekai Tower Defense подключён!</b>\n"
+                "<b>Команды: /status — текущие эвенты, /mute — пауза.</b>",
+                reply_markup=build_play_keyboard(self.game_url, self.tg.custom_emoji_btn_ok),
+                fallback_markup=build_play_keyboard(self.game_url, False),
             )
 
     def handle_passive_discovery(self, chat: Dict[str, Any]) -> None:
@@ -463,7 +559,6 @@ class EventBroadcasterBot:
         user = msg.get("from") or {}
         uid = int(user["id"]) if "id" in user else None
 
-        # Auto-discover any group/supergroup where the bot sees activity
         if ctype in ("group", "supergroup"):
             self.handle_passive_discovery(chat)
 
@@ -473,37 +568,35 @@ class EventBroadcasterBot:
 
         parts = text.split()
         raw_cmd = parts[0].split("@")[0].lower()
-        # Ignore commands explicitly addressed to another bot
         if "@" in parts[0] and self.tg.bot_username:
             target_bot = parts[0].split("@", 1)[1].lower()
             if target_bot != self.tg.bot_username.lower():
                 return
-
         args = parts[1:]
 
         if raw_cmd in ("/start", "/help"):
             if ctype == "private":
                 reply = (
-                    "⚔️ <b>Issekai Tower Defense — Бот Глобальных Ивентов</b>\n\n"
-                    "Добавь меня в любую <b>группу</b> или администратором в <b>Telegram-канал (ТГК)</b> "
-                    "с правом публикации сообщений — я подключусь <b>автоматически</b> и начну сообщать о старте "
-                    "всех глобальных ивентов:\n"
-                    "• 🪙 <b>Монеты</b> (ручные + выходные Сб x2)\n"
-                    "• 🍀 <b>Удача</b> (ручные + выходные Вс x2)\n"
-                    "• ⚡ <b>Опыт (XP)</b>\n\n"
+                    "<b>⚔️ Issekai Tower Defense — Бот Глобальных Эвентов</b>\n\n"
+                    "Добавь меня в любую <b>группу</b> или админом в <b>ТГК (канал)</b> "
+                    "с правом публиковать сообщения — я сам подключусь и буду постить глобальные эвенты "
+                    "с живым обновляемым таймером:\n"
+                    "• Удача • Монеты • Опыт\n\n"
                     "<b>Команды:</b>\n"
-                    "/status — какие ивенты активны прямо сейчас\n"
+                    "/status — текущие активные эвенты\n"
                     "/chats — список подключённых групп и ТГК (админ)\n"
                     "/check — перепроверить права и опросить Roblox (админ)\n"
-                    "/test_event [coins|luck|xp|combo] — предпросмотр поста (админ)\n"
-                    "/broadcast_test [coins|luck|xp|combo] — тестовая рассылка во все чаты (админ)"
+                    "/test_event [luck|coins|xp] [секунды] — живой тест в этом чате (админ)\n"
+                    "/broadcast_test [luck|coins|xp] [секунды] — живой тест во все чаты (админ)"
                 )
             else:
-                reply = (
-                    "⚔️ <b>Issekai TD Global Events Bot активен в этом чате!</b>\n"
-                    "Используйте /status чтобы посмотреть текущие ивенты, или /mute для паузы уведомлений."
-                )
-            self.tg.send_html(cid, reply, reply_markup=build_play_keyboard(self.game_url))
+                reply = "<b>⚔️ Бот глобальных эвентов активен! /status — текущие эвенты, /mute — пауза.</b>"
+            self.tg.send_html(
+                cid,
+                reply,
+                reply_markup=build_play_keyboard(self.game_url, self.tg.custom_emoji_btn_ok),
+                fallback_markup=build_play_keyboard(self.game_url, False),
+            )
             return
 
         if raw_cmd in ("/status", "/events"):
@@ -511,23 +604,25 @@ class EventBroadcasterBot:
             eff = self.tracker.get_effective_map(now_ts)
             self.tg.send_html(
                 cid,
-                format_status_message(eff, now_ts, self.tracker.enable_weekend_schedule),
-                reply_markup=build_play_keyboard(self.game_url),
+                format_status_message(eff, now_ts, self.tracker.enable_weekend_schedule, self.tg.custom_emoji_text_ok),
+                reply_markup=build_play_keyboard(self.game_url, self.tg.custom_emoji_btn_ok),
+                fallback_text=format_status_message(eff, now_ts, self.tracker.enable_weekend_schedule, False),
+                fallback_markup=build_play_keyboard(self.game_url, False),
             )
             return
 
         if raw_cmd in ("/mute", "/unmute") and ctype in ("group", "supergroup"):
             if not self.is_chat_admin(cid, uid):
-                self.tg.send_html(cid, "⛔ Только администраторы группы могут менять настройки уведомлений.")
+                self.tg.send_html(cid, "<b>⛔ Только администраторы группы могут менять настройки.</b>")
                 return
             mute = raw_cmd == "/mute"
             if self.targets.get(cid) is None:
                 self.verify_and_register_chat(cid)
             self.targets.set_muted(cid, mute)
             msg_txt = (
-                "🔕 Уведомления о глобальных ивентах в этом чате приостановлены. Вернуть: /unmute"
+                "<b>🔕 Уведомления отключены. Вернуть: /unmute</b>"
                 if mute
-                else "🔔 Уведомления о глобальных ивентах снова включены!"
+                else "<b>🔔 Уведомления снова включены!</b>"
             )
             self.tg.send_html(cid, msg_txt)
             return
@@ -537,19 +632,19 @@ class EventBroadcasterBot:
                 if ctype == "private":
                     self.tg.send_html(
                         cid,
-                        f"⛔ Команда только для админов.\nВаш Telegram ID: <code>{uid}</code>\n"
-                        f"Добавьте его в <code>ADMIN_USER_IDS</code> в настройках бота.",
+                        f"<b>⛔ Только для админов.</b>\nВаш Telegram ID: <code>{uid}</code>\n"
+                        f"Укажите его в <code>ADMIN_USER_IDS</code>.",
                     )
                 return
             all_chats = self.targets.list_all()
             if not all_chats:
                 self.tg.send_html(
                     cid,
-                    "📭 Пока нет подключённых групп и каналов.\n"
-                    "Добавьте бота в любую группу или админом в ТГК (с правом публиковать посты) — он появится здесь автоматически!",
+                    "<b>📭 Пока нет подключённых групп и ТГК.</b>\n"
+                    "Добавьте бота в группу или админом в канал (с правом постить) — он появится здесь сам.",
                 )
                 return
-            lines = [f"📋 <b>Подключённые чаты и ТГК ({len(all_chats)}):</b>", ""]
+            lines = [f"<b>📋 Подключённые чаты и ТГК ({len(all_chats)}):</b>", ""]
             active_cnt = 0
             for rec in all_chats:
                 is_on = bool(rec.get("enabled") and rec.get("can_write") and not rec.get("muted"))
@@ -560,7 +655,11 @@ class EventBroadcasterBot:
                 title = html.escape(str(rec.get("title") or rec.get("chat_id")))
                 uname = f" (@{html.escape(str(rec['username']))})" if rec.get("username") else ""
                 lines.append(f"{badge} <b>[{kind_lbl}]</b> {title}{uname} — <code>{rec['chat_id']}</code>")
-            lines.extend(["", f"Активных для рассылки: <b>{active_cnt}</b>"])
+            lines.extend([
+                "",
+                f"<b>Активных для рассылки: {active_cnt}</b>",
+                f"<b>Живых таймеров в работе: {len(self.active_msgs.list_all())}</b>",
+            ])
             self.tg.send_html(cid, "\n".join(lines))
             return
 
@@ -573,46 +672,137 @@ class EventBroadcasterBot:
             ds_mode = "Roblox Open Cloud API + Weekend Auto" if self.ds_client.configured else "Только Weekend Auto (ROBLOX_API_KEY не задан)"
             self.tg.send_html(
                 cid,
-                f"✅ Проверка завершена!\n• Активных групп/ТГК: <b>{active}</b>\n• Источник: <b>{ds_mode}</b>",
+                f"<b>✅ Проверка завершена!</b>\n• Активных групп/ТГК: <b>{active}</b>\n• Источник: <b>{ds_mode}</b>",
             )
             return
 
         if raw_cmd in ("/test_event", "/broadcast_test"):
             if not self.is_admin_user(uid):
                 return
-            kind_arg = (args[0].lower() if args else "coins")
-            now_ts = int(time.time())
-            if kind_arg == "combo":
-                sample = [
-                    {"kind": "coins", "mult": 2.0, "end_time": now_ts + 3600, "source": "manual", "change": "started"},
-                    {"kind": "luck", "mult": 2.0, "end_time": now_ts + 3600, "source": "manual", "change": "started"},
-                    {"kind": "xp", "mult": 2.0, "end_time": now_ts + 3600, "source": "manual", "change": "started"},
-                ]
-            elif kind_arg in EVENT_META:
-                sample = [
-                    {"kind": kind_arg, "mult": 2.0, "end_time": now_ts + 3600, "source": "manual", "change": "started"}
-                ]
-            else:
-                self.tg.send_html(cid, "Использование: <code>/test_event coins|luck|xp|combo</code>")
+            kind_arg = (args[0].lower() if args else "luck")
+            if kind_arg not in EVENT_META:
+                self.tg.send_html(cid, "<b>Использование:</b> <code>/test_event luck|coins|xp [секунд]</code>")
                 return
-
-            msg_html = format_event_announcement(sample, now_ts)
+            dur_sec = 7830  # default 2:10:30 like user's reference!
+            if len(args) >= 2:
+                try:
+                    dur_sec = max(15, min(86400, int(args[1])))
+                except ValueError:
+                    pass
+            now_ts = int(time.time())
+            end_ts = now_ts + dur_sec
             if raw_cmd == "/test_event":
-                self.tg.send_html(cid, msg_html, reply_markup=build_play_keyboard(self.game_url))
+                self._send_event_to_chat(cid, kind_arg, 2.0, end_ts, now_ts, is_test=True)
             else:
-                ok_c, fail_c = self.broadcast_html(msg_html, include_play_btn=True)
-                self.tg.send_html(cid, f"📣 Тестовая рассылка завершена: доставлено <b>{ok_c}</b>, ошибок <b>{fail_c}</b>.")
+                ok_c, fail_c = self.broadcast_event(kind_arg, 2.0, end_ts, now_ts, is_test=True)
+                self.tg.send_html(cid, f"<b>📣 Тест отправлен: доставлено {ok_c}, ошибок {fail_c}.</b>")
 
     def process_poll_cycle(self) -> None:
         self.tracker.poll_datastore()
         now_ts = int(time.time())
         started, ended, _ = self.tracker.evaluate_transitions(now_ts)
-        if started:
-            text = format_event_announcement(started, now_ts)
-            self.broadcast_html(text, include_play_btn=True)
-        if ended and self.notify_event_end:
-            for kind in ended:
-                self.broadcast_html(format_event_ended(kind), include_play_btn=False)
+
+        for ev in started:
+            kind = ev["kind"]
+            mult = float(ev["mult"])
+            end_time = int(ev["end_time"])
+            change = ev.get("change", "started")
+            # If upgraded or extended AND live posts already exist -> update them in-place instead of spamming!
+            if change in ("extended", "upgraded") and self.active_msgs.count_live_for_kind(kind) > 0:
+                cnt = self.active_msgs.update_event_params(kind, mult, end_time)
+                log.info("Updated %d live %s post(s) in-place (%s -> x%g, end=%s)", cnt, kind, change, mult, end_time)
+            else:
+                self.broadcast_event(kind, mult, end_time, now_ts, is_test=False)
+
+        for kind in ended:
+            # Force immediate final edit ("ЗАВЕРШЁН") on all live posts of this kind
+            self.active_msgs.update_event_params(kind, 1.0, 0)
+
+    def _timer_tick_once(self) -> None:
+        """Edits due live countdown messages using adaptive throttling to prevent Telegram 429 errors."""
+        now_f = time.time()
+        now_ts = int(now_f)
+        msgs = self.active_msgs.list_all()
+        if not msgs:
+            return
+        total_active = len(msgs)
+        markup = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok)
+
+        for rec in msgs:
+            if self._stop.is_set():
+                return
+            next_at = float(rec.get("next_edit_at", 0.0))
+            if now_f < next_at:
+                continue
+
+            cid = int(rec["chat_id"])
+            mid = int(rec["message_id"])
+            kind = str(rec["kind"])
+            mult = float(rec.get("mult", 2.0))
+            end_time = int(rec.get("end_time", 0))
+            rem = max(0, end_time - now_ts)
+
+            # Use original mult on final "ЗАВЕРШЁН" banner (if end_time was zeroed by stop, keep >= 2 for display)
+            disp_mult = mult if mult > 1.0 else 2.0
+            new_text = format_event_post(kind, disp_mult, end_time, now_ts, use_custom_emoji=self.tg.custom_emoji_text_ok)
+
+            if new_text == rec.get("last_text"):
+                if rem <= 0:
+                    self.active_msgs.remove(cid, mid)
+                else:
+                    interval = compute_adaptive_edit_interval(total_active, rem, self.timer_min_interval)
+                    self.active_msgs.defer_edit(cid, mid, now_f + interval)
+                continue
+
+            res = self.tg.edit_html(cid, mid, new_text, reply_markup=markup)
+            if res.get("ok"):
+                if rem <= 0:
+                    self.active_msgs.remove(cid, mid)
+                else:
+                    interval = compute_adaptive_edit_interval(total_active, rem, self.timer_min_interval)
+                    self.active_msgs.mark_edited(cid, mid, new_text, time.time() + interval)
+            else:
+                code = int(res.get("error_code") or 0)
+                desc = str(res.get("description") or "")
+                low = desc.lower()
+                if "message is not modified" in low:
+                    if rem <= 0:
+                        self.active_msgs.remove(cid, mid)
+                    else:
+                        interval = compute_adaptive_edit_interval(total_active, rem, self.timer_min_interval)
+                        self.active_msgs.mark_edited(cid, mid, new_text, time.time() + interval)
+                elif code == 429:
+                    retry_after = int(((res.get("parameters") or {}).get("retry_after")) or 10)
+                    log.warning("Timer edit 429 on %s:%s -> backing off %ss", cid, mid, retry_after + 2)
+                    self.active_msgs.defer_edit(cid, mid, time.time() + retry_after + 2.0)
+                elif code in (400, 403) and any(
+                    tok in low
+                    for tok in (
+                        "message to edit not found",
+                        "message can't be edited",
+                        "chat not found",
+                        "forbidden",
+                        "not enough rights",
+                        "kicked",
+                    )
+                ):
+                    log.info("Stopping live timer for %s:%s (%s)", cid, mid, desc)
+                    self.active_msgs.remove(cid, mid)
+                else:
+                    # Transient network/server glitch -> retry in 15s
+                    self.active_msgs.defer_edit(cid, mid, time.time() + 15.0)
+
+            # Small pacing gap (~10 edits/sec ceiling across all chats)
+            time.sleep(0.10)
+
+    def _timer_update_loop(self) -> None:
+        log.info("Live countdown timer loop started (min_interval=%ss)", self.timer_min_interval)
+        while not self._stop.is_set():
+            try:
+                self._timer_tick_once()
+            except Exception as e:
+                log.exception("Unhandled error in timer loop: %s", e)
+            self._stop.wait(1.0)
 
     def _poll_roblox_loop(self) -> None:
         interval = max(10, int(self.cfg.get("poll_interval_sec") or 15))
@@ -677,6 +867,7 @@ class EventBroadcasterBot:
                             "ok": True,
                             "bot": bot_ref.tg.bot_username,
                             "active_targets": len(bot_ref.targets.get_broadcast_targets()),
+                            "live_timers": len(bot_ref.active_msgs.list_all()),
                             "events": bot_ref.tracker.get_effective_map(),
                         },
                     )
@@ -719,13 +910,13 @@ class EventBroadcasterBot:
                     bot_ref.tracker.ingest_manual_push(kind, mult, end_time)
 
                 started, ended, cur = bot_ref.tracker.evaluate_transitions(now_ts)
-                sent_ok = 0
-                if started:
-                    sent_ok, _ = bot_ref.broadcast_html(format_event_announcement(started, now_ts), True)
-                if ended and bot_ref.notify_event_end:
-                    for k in ended:
-                        bot_ref.broadcast_html(format_event_ended(k), False)
-                self._send_json(200, {"ok": True, "announced": len(started), "sent_chats": sent_ok, "events": cur})
+                sent_total = 0
+                for ev in started:
+                    ok_c, _ = bot_ref.broadcast_event(ev["kind"], float(ev["mult"]), int(ev["end_time"]), now_ts)
+                    sent_total += ok_c
+                for k in ended:
+                    bot_ref.active_msgs.update_event_params(k, 1.0, 0)
+                self._send_json(200, {"ok": True, "announced": len(started), "sent_chats": sent_total, "events": cur})
 
         host = str(self.cfg.get("listen_host") or "0.0.0.0")
         srv = ThreadingHTTPServer((host, port), Handler)
@@ -746,6 +937,9 @@ class EventBroadcasterBot:
 
         monitor_thread = threading.Thread(target=self._poll_roblox_loop, daemon=True, name="roblox-monitor")
         monitor_thread.start()
+
+        timer_thread = threading.Thread(target=self._timer_update_loop, daemon=True, name="live-timer")
+        timer_thread.start()
 
         try:
             self._telegram_loop()
