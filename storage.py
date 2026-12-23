@@ -265,3 +265,85 @@ class ActiveMessagesStore:
             if k in self._msgs:
                 del self._msgs[k]
                 self._save_unlocked()
+
+
+class ChatMembersStore:
+    """Remembers non-bot members seen in each group/supergroup for clean /all pings across restarts."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        raw = read_json_safe(path, {"members": {}})
+        members = raw.get("members") if isinstance(raw, dict) else {}
+        self._members: Dict[str, Dict[str, Dict[str, Any]]] = members if isinstance(members, dict) else {}
+
+    def _save_unlocked(self) -> None:
+        write_atomic_json(self.path, {"members": self._members})
+
+    def upsert_member(
+        self,
+        chat_id: int,
+        user_id: int,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        is_bot: bool = False,
+    ) -> bool:
+        if is_bot or not user_id:
+            return False
+        ckey = str(chat_id)
+        ukey = str(user_id)
+        now = int(time.time())
+        with self._lock:
+            chat_map = self._members.setdefault(ckey, {})
+            existing = chat_map.get(ukey)
+            new_uname = username or (existing.get("username") if existing else None)
+            new_fname = first_name or (existing.get("first_name") if existing else "")
+            changed = (
+                existing is None
+                or existing.get("username") != new_uname
+                or existing.get("first_name") != new_fname
+            )
+            chat_map[ukey] = {
+                "user_id": int(user_id),
+                "username": new_uname,
+                "first_name": new_fname,
+                "updated_at": now,
+            }
+            if changed:
+                self._save_unlocked()
+            return changed
+
+    def remove_member(self, chat_id: int, user_id: int) -> bool:
+        ckey = str(chat_id)
+        ukey = str(user_id)
+        with self._lock:
+            chat_map = self._members.get(ckey)
+            if not chat_map or ukey not in chat_map:
+                return False
+            del chat_map[ukey]
+            self._save_unlocked()
+            return True
+
+    def migrate_chat_id(self, old_chat_id: int, new_chat_id: int) -> None:
+        old_key = str(old_chat_id)
+        new_key = str(new_chat_id)
+        with self._lock:
+            old_map = self._members.pop(old_key, None)
+            if not old_map:
+                return
+            dst = self._members.setdefault(new_key, {})
+            dst.update(old_map)
+            self._save_unlocked()
+
+    def list_members(self, chat_id: int, exclude_user_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        ckey = str(chat_id)
+        with self._lock:
+            chat_map = self._members.get(ckey) or {}
+            out = [
+                dict(rec)
+                for rec in chat_map.values()
+                if exclude_user_id is None or int(rec.get("user_id", 0)) != int(exclude_user_id)
+            ]
+        out.sort(key=lambda r: int(r.get("user_id", 0)))
+        return out
+

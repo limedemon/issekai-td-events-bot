@@ -33,7 +33,7 @@ from formatter import (
     format_event_post,
     format_status_message,
 )
-from storage import ActiveMessagesStore, EventStateStore, TargetStore
+from storage import ActiveMessagesStore, ChatMembersStore, EventStateStore, TargetStore
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
@@ -41,6 +41,11 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 TARGETS_PATH = os.path.join(DATA_DIR, "targets.json")
 STATE_PATH = os.path.join(DATA_DIR, "event_state.json")
 ACTIVE_MSGS_PATH = os.path.join(DATA_DIR, "active_messages.json")
+MEMBERS_PATH = os.path.join(DATA_DIR, "members.json")
+
+PING_CHUNK_SIZE = 5  # Telegram notifies up to 5 mentioned users per single message
+PING_COOLDOWN_SEC = 30
+INVISIBLE_MENTION_CHAR = "\u2060"  # Word Joiner: zero visual clutter, real Telegram ping!
 
 logging.basicConfig(
     level=logging.INFO,
@@ -197,6 +202,23 @@ def compute_adaptive_edit_interval(active_msg_count: int, remaining_sec: int, mi
     return float(max(per_chat, global_guard))
 
 
+def build_invisible_ping_chunks(user_ids: List[int], chunk_size: int = PING_CHUNK_SIZE) -> List[str]:
+    """Splits user IDs into Telegram-safe batches (<=5 per message) of zero-width HTML mention links."""
+    size = max(1, int(chunk_size))
+    deduped: List[int] = []
+    seen = set()
+    for raw_uid in user_ids:
+        uid = int(raw_uid)
+        if uid > 0 and uid not in seen:
+            seen.add(uid)
+            deduped.append(uid)
+    chunks: List[str] = []
+    for i in range(0, len(deduped), size):
+        batch = deduped[i : i + size]
+        chunks.append("".join(f'<a href="tg://user?id={u}">{INVISIBLE_MENTION_CHAR}</a>' for u in batch))
+    return chunks
+
+
 def _is_custom_emoji_error(res: Dict[str, Any]) -> bool:
     if int(res.get("error_code") or 0) != 400:
         return False
@@ -253,7 +275,7 @@ class TelegramClient:
             {
                 "offset": offset,
                 "timeout": timeout,
-                "allowed_updates": ["message", "channel_post", "my_chat_member", "callback_query"],
+                "allowed_updates": ["message", "channel_post", "my_chat_member", "chat_member", "callback_query"],
             },
             timeout=timeout + 10,
         )
@@ -275,6 +297,7 @@ class TelegramClient:
         disable_preview: bool = True,
         fallback_text: Optional[str] = None,
         fallback_markup: Optional[Dict[str, Any]] = None,
+        reply_to_message_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -284,6 +307,9 @@ class TelegramClient:
         }
         if reply_markup:
             payload["reply_markup"] = reply_markup
+        if reply_to_message_id:
+            payload["reply_to_message_id"] = int(reply_to_message_id)
+            payload["allow_sending_without_reply"] = True
 
         for attempt in range(3):
             res = self.call("sendMessage", payload, timeout=20)
@@ -331,6 +357,15 @@ class TelegramClient:
             payload["reply_markup"] = reply_markup
         return self.call("editMessageText", payload, timeout=15)
 
+    def delete_message(self, chat_id: int, message_id: int) -> Dict[str, Any]:
+        return self.call("deleteMessage", {"chat_id": chat_id, "message_id": int(message_id)}, timeout=10)
+
+    def get_chat_administrators(self, chat_id: int) -> List[Dict[str, Any]]:
+        res = self.call("getChatAdministrators", {"chat_id": chat_id}, timeout=12)
+        if res.get("ok") and isinstance(res.get("result"), list):
+            return res["result"]
+        return []
+
 
 class EventBroadcasterBot:
     def __init__(self, cfg: Dict[str, Any]) -> None:
@@ -339,6 +374,8 @@ class EventBroadcasterBot:
         self.targets = TargetStore(TARGETS_PATH)
         self.state_store = EventStateStore(STATE_PATH)
         self.active_msgs = ActiveMessagesStore(ACTIVE_MSGS_PATH)
+        self.members = ChatMembersStore(MEMBERS_PATH)
+        self._last_ping_at: Dict[int, float] = {}
         self.ds_client = RobloxDataStoreClient(
             api_key=cfg["roblox_api_key"],
             universe_id=cfg["roblox_universe_id"],
@@ -488,6 +525,7 @@ class EventBroadcasterBot:
                         new_cid = int(migrated_to)
                         log.info("Chat %s migrated to supergroup %s; retrying send", cid, new_cid)
                         self.targets.migrate_chat_id(cid, new_cid)
+                        self.members.migrate_chat_id(cid, new_cid)
                         retry = self._send_event_to_chat(new_cid, kind, mult, end_time, now_ts, is_test=is_test)
                         if retry.get("ok"):
                             sent_ok += 1
@@ -557,6 +595,119 @@ class EventBroadcasterBot:
                 fallback_markup=build_play_keyboard(self.game_url, False),
             )
 
+    def _record_user_obj(self, chat_id: int, user_obj: Any) -> None:
+        if not isinstance(user_obj, dict) or "id" not in user_obj:
+            return
+        if user_obj.get("is_bot"):
+            return
+        self.members.upsert_member(
+            chat_id=chat_id,
+            user_id=int(user_obj["id"]),
+            username=user_obj.get("username"),
+            first_name=user_obj.get("first_name"),
+            is_bot=False,
+        )
+
+    def sync_group_admins(self, chat_id: int) -> None:
+        for item in self.tg.get_chat_administrators(chat_id):
+            if isinstance(item, dict):
+                self._record_user_obj(chat_id, item.get("user"))
+
+    def handle_chat_member(self, upd: Dict[str, Any]) -> None:
+        chat = upd.get("chat") or {}
+        if chat.get("type") not in ("group", "supergroup"):
+            return
+        cid = int(chat.get("id", 0))
+        if not cid:
+            return
+        new_mem = upd.get("new_chat_member") or {}
+        user_obj = new_mem.get("user")
+        status = str(new_mem.get("status", ""))
+        if not isinstance(user_obj, dict) or "id" not in user_obj or user_obj.get("is_bot"):
+            return
+        if status in ("left", "kicked"):
+            self.members.remove_member(cid, int(user_obj["id"]))
+        else:
+            self._record_user_obj(cid, user_obj)
+
+    def handle_all_ping(self, cid: int, uid: Optional[int], msg: Dict[str, Any], raw_text: str) -> None:
+        if not self.is_chat_admin(cid, uid):
+            res = self.tg.send_html(cid, "<b>⛔ Только администраторы группы могут использовать /all.</b>")
+            if res.get("ok") and isinstance(res.get("result"), dict):
+                warn_mid = int(res["result"]["message_id"])
+                threading.Timer(6.0, lambda: self.tg.delete_message(cid, warn_mid)).start()
+            return
+
+        now = time.time()
+        elapsed = now - self._last_ping_at.get(cid, 0.0)
+        if elapsed < PING_COOLDOWN_SEC:
+            left = max(1, int(math.ceil(PING_COOLDOWN_SEC - elapsed)))
+            res = self.tg.send_html(cid, f"<b>⏳ Подождите {left} сек. перед следующим /all.</b>")
+            if res.get("ok") and isinstance(res.get("result"), dict):
+                warn_mid = int(res["result"]["message_id"])
+                threading.Timer(5.0, lambda: self.tg.delete_message(cid, warn_mid)).start()
+            return
+        self._last_ping_at[cid] = now
+
+        # Sync all current admins so even silent admins are guaranteed to get pinged
+        self.sync_group_admins(cid)
+        known = self.members.list_members(cid, exclude_user_id=uid)
+        user_ids = [int(m["user_id"]) for m in known]
+        chunks = build_invisible_ping_chunks(user_ids, PING_CHUNK_SIZE)
+
+        # Extract custom announcement text right after `/all[@bot]` (preserves newlines!)
+        parts = raw_text.split(None, 1)
+        custom_note = parts[1].strip() if len(parts) > 1 else ""
+
+        sender = msg.get("from") or {}
+        if sender.get("username"):
+            caller_lbl = f"@{html.escape(str(sender['username']))}"
+        else:
+            caller_lbl = html.escape(str(sender.get("first_name") or "Админ"))
+
+        reply_to_id: Optional[int] = None
+        reply_msg = msg.get("reply_to_message")
+        if isinstance(reply_msg, dict) and "message_id" in reply_msg:
+            reply_to_id = int(reply_msg["message_id"])
+
+        # Remove the /all trigger message cleanly (if bot has delete rights) so only 1 clean message stays!
+        trigger_mid = msg.get("message_id")
+        if trigger_mid:
+            self.tg.delete_message(cid, int(trigger_mid))
+
+        if not chunks:
+            self.tg.send_html(
+                cid,
+                "<b>📢 Общий сбор!</b>\n<i>Пока в базе нет других участников — бот автоматически запоминает всех, кто пишет в чат или является админом.</i>",
+                reply_to_message_id=reply_to_id,
+            )
+            return
+
+        if custom_note:
+            header = f"<b>📢 Общий сбор</b> <i>({caller_lbl})</i>\n{html.escape(custom_note)}"
+        else:
+            header = f"<b>📢 Общий сбор!</b> <i>({caller_lbl})</i>"
+
+        # 1st batch of invisible mentions goes directly into the single clean visible announcement!
+        main_text = f"{header}{chunks[0]}"
+        self.tg.send_html(cid, main_text, reply_to_message_id=reply_to_id)
+
+        # Extra batches (>5 members): send tiny ping carriers and auto-delete them right away so chat stays 100% clean!
+        if len(chunks) > 1:
+            def _dispatch_extra_batches(extra_chunks: List[str]) -> None:
+                sent_ids: List[int] = []
+                for ch in extra_chunks:
+                    res = self.tg.send_html(cid, f"<b>🔔</b>{ch}")
+                    if res.get("ok") and isinstance(res.get("result"), dict):
+                        sent_ids.append(int(res["result"]["message_id"]))
+                    time.sleep(0.18)
+                time.sleep(1.2)
+                for mid in sent_ids:
+                    self.tg.delete_message(cid, mid)
+                    time.sleep(0.08)
+
+            threading.Thread(target=_dispatch_extra_batches, args=(chunks[1:],), daemon=True, name="all-ping").start()
+
     def handle_passive_discovery(self, chat: Dict[str, Any]) -> None:
         ctype = str(chat.get("type", ""))
         if ctype not in ("group", "supergroup", "channel"):
@@ -575,6 +726,15 @@ class EventBroadcasterBot:
 
         if ctype in ("group", "supergroup"):
             self.handle_passive_discovery(chat)
+            self._record_user_obj(cid, user)
+            reply_msg = msg.get("reply_to_message")
+            if isinstance(reply_msg, dict):
+                self._record_user_obj(cid, reply_msg.get("from"))
+            for new_u in msg.get("new_chat_members") or []:
+                self._record_user_obj(cid, new_u)
+            left_u = msg.get("left_chat_member")
+            if isinstance(left_u, dict) and "id" in left_u and not left_u.get("is_bot"):
+                self.members.remove_member(cid, int(left_u["id"]))
 
         # Private chat: forwarding ANY post from a channel or group instantly connects it + its linked group!
         if ctype == "private":
@@ -637,7 +797,7 @@ class EventBroadcasterBot:
                     "/broadcast_test [luck|coins|xp] [секунды] — живой тест во все чаты (админ)"
                 )
             else:
-                reply = "<b>⚔️ Бот глобальных эвентов активен! /status — текущие эвенты, /mute — пауза.</b>"
+                reply = "<b>⚔️ Бот глобальных эвентов активен! /status — текущие эвенты, /all [текст] — тихий пинг всех (админ), /mute — пауза.</b>"
             self.tg.send_html(
                 cid,
                 reply,
@@ -656,6 +816,10 @@ class EventBroadcasterBot:
                 fallback_text=format_status_message(eff, now_ts, self.tracker.enable_weekend_schedule, False),
                 fallback_markup=build_play_keyboard(self.game_url, False),
             )
+            return
+
+        if raw_cmd == "/all" and ctype in ("group", "supergroup"):
+            self.handle_all_ping(cid, uid, msg, text)
             return
 
         if raw_cmd in ("/mute", "/unmute") and ctype in ("group", "supergroup"):
@@ -912,6 +1076,8 @@ class EventBroadcasterBot:
                 try:
                     if "my_chat_member" in upd:
                         self.handle_my_chat_member(upd["my_chat_member"])
+                    elif "chat_member" in upd:
+                        self.handle_chat_member(upd["chat_member"])
                     elif "channel_post" in upd:
                         post = upd["channel_post"]
                         if isinstance(post, dict) and isinstance(post.get("chat"), dict):

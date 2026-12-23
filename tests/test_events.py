@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bot import compute_adaptive_edit_interval, member_can_write
+from bot import INVISIBLE_MENTION_CHAR, build_invisible_ping_chunks, compute_adaptive_edit_interval, member_can_write
 from events_monitor import GlobalEventTracker, get_weekend_event_schedule, merge_event
 from formatter import (
     EMOJI_COINS_ID,
@@ -22,7 +22,7 @@ from formatter import (
     format_event_post,
     format_status_message,
 )
-from storage import ActiveMessagesStore, EventStateStore, TargetStore
+from storage import ActiveMessagesStore, ChatMembersStore, EventStateStore, TargetStore
 
 
 class TestIssekaiEventsBot(unittest.TestCase):
@@ -117,6 +117,30 @@ class TestIssekaiEventsBot(unittest.TestCase):
             # No duplicate on next poll
             started2, _, _ = tracker.evaluate_transitions(t0 + 20)
             self.assertEqual(started2, [])
+
+    def test_all_ping_member_store_and_invisible_chunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ms = ChatMembersStore(os.path.join(tmp, "members.json"))
+            self.assertTrue(ms.upsert_member(-100555, 101, "alice", "Alice", False))
+            self.assertTrue(ms.upsert_member(-100555, 102, None, "Bob", False))
+            self.assertFalse(ms.upsert_member(-100555, 999, "some_bot", "Bot", True))  # bots ignored
+            self.assertEqual([m["user_id"] for m in ms.list_members(-100555)], [101, 102])
+            self.assertEqual([m["user_id"] for m in ms.list_members(-100555, exclude_user_id=101)], [102])
+            ms.remove_member(-100555, 102)
+            self.assertEqual([m["user_id"] for m in ms.list_members(-100555)], [101])
+
+            # Reload from disk
+            ms2 = ChatMembersStore(os.path.join(tmp, "members.json"))
+            self.assertEqual([m["user_id"] for m in ms2.list_members(-100555)], [101])
+
+        # Invisible chunking: 12 unique users (+ duplicate) -> 3 chunks (5 + 5 + 2) using zero-width char
+        chunks = build_invisible_ping_chunks([1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11, 12], chunk_size=5)
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(chunks[0].count("tg://user?id="), 5)
+        self.assertEqual(chunks[1].count("tg://user?id="), 5)
+        self.assertEqual(chunks[2].count("tg://user?id="), 2)
+        self.assertIn(INVISIBLE_MENTION_CHAR, chunks[0])
+        self.assertNotIn("@", chunks[0])
 
 
 if __name__ == "__main__":
