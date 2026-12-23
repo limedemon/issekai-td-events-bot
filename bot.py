@@ -369,7 +369,7 @@ class EventBroadcasterBot:
             return res["result"].get("status") in ("administrator", "creator")
         return False
 
-    def verify_and_register_chat(self, chat_ref: Any) -> Optional[Dict[str, Any]]:
+    def verify_and_register_chat(self, chat_ref: Any, follow_linked: bool = True) -> Optional[Dict[str, Any]]:
         if not self.tg.bot_id:
             return None
         chat_res = self.tg.call("getChat", {"chat_id": chat_ref}, timeout=12)
@@ -404,6 +404,17 @@ class EventBroadcasterBot:
             reason=reason,
         )
         log.info("Verified %s '%s' (%s): can_write=%s (%s)", ctype, title, cid, can_write, reason)
+
+        # Auto-discover linked discussion group (for channels) OR parent channel (for discussion groups)!
+        linked_id = chat.get("linked_chat_id")
+        if follow_linked and linked_id:
+            try:
+                linked_int = int(linked_id)
+                if linked_int != cid:
+                    log.info("Auto-discovering linked_chat_id=%s for '%s' (%s)", linked_int, title, cid)
+                    self.verify_and_register_chat(linked_int, follow_linked=False)
+            except (TypeError, ValueError):
+                pass
         return rec
 
     def sync_all_known_chats(self) -> None:
@@ -533,6 +544,9 @@ class EventBroadcasterBot:
             can_write,
             reason,
         )
+        # Also auto-discover linked discussion group / parent channel right away!
+        if can_write:
+            self.verify_and_register_chat(cid, follow_linked=True)
         old_status = str((upd.get("old_chat_member") or {}).get("status", ""))
         if ctype in ("group", "supergroup") and can_write and old_status in ("left", "kicked", ""):
             self.tg.send_html(
@@ -562,6 +576,38 @@ class EventBroadcasterBot:
         if ctype in ("group", "supergroup"):
             self.handle_passive_discovery(chat)
 
+        # Private chat: forwarding ANY post from a channel or group instantly connects it + its linked group!
+        if ctype == "private":
+            fwd_chat: Optional[Dict[str, Any]] = None
+            fwd_origin = msg.get("forward_origin")
+            if isinstance(fwd_origin, dict) and isinstance(fwd_origin.get("chat"), dict):
+                fwd_chat = fwd_origin["chat"]
+            elif isinstance(msg.get("forward_from_chat"), dict):
+                fwd_chat = msg["forward_from_chat"]
+
+            if fwd_chat and fwd_chat.get("type") in ("channel", "group", "supergroup"):
+                if not self.admin_ids or self.is_admin_user(uid):
+                    fcid = int(fwd_chat["id"])
+                    ftitle = html.escape(str(fwd_chat.get("title") or fcid))
+                    rec = self.verify_and_register_chat(fcid, follow_linked=True)
+                    if rec and rec.get("can_write"):
+                        total_on = len(self.targets.get_broadcast_targets())
+                        self.tg.send_html(
+                            cid,
+                            f"<b>✅ Подключено: {ftitle} (<code>{fcid}</code>)</b>\n"
+                            f"<i>Привязанная группа/канал тоже проверена автоматически!</i>\n"
+                            f"<b>Всего активных чатов/ТГК: {total_on}</b> (проверить: /chats)",
+                        )
+                    else:
+                        why = (rec or {}).get("reason", "бот не добавлен или нет права публиковать")
+                        self.tg.send_html(
+                            cid,
+                            f"<b>⚠️ Не удалось подключить {ftitle} (<code>{fcid}</code>)</b>\n"
+                            f"Причина: <code>{html.escape(str(why))}</code>\n"
+                            f"Убедитесь, что бот добавлен <b>администратором</b> с правом публикации сообщений.",
+                        )
+                    return
+
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
             return
@@ -585,6 +631,7 @@ class EventBroadcasterBot:
                     "<b>Команды:</b>\n"
                     "/status — текущие активные эвенты\n"
                     "/chats — список подключённых групп и ТГК (админ)\n"
+                    "/addchat @channel — подключить ТГК/группу вручную (или просто перешли сюда пост из ТГК!)\n"
                     "/check — перепроверить права и опросить Roblox (админ)\n"
                     "/test_event [luck|coins|xp] [секунды] — живой тест в этом чате (админ)\n"
                     "/broadcast_test [luck|coins|xp] [секунды] — живой тест во все чаты (админ)"
@@ -661,6 +708,39 @@ class EventBroadcasterBot:
                 f"<b>Живых таймеров в работе: {len(self.active_msgs.list_all())}</b>",
             ])
             self.tg.send_html(cid, "\n".join(lines))
+            return
+
+        if raw_cmd == "/addchat":
+            if not self.is_admin_user(uid):
+                if ctype == "private":
+                    self.tg.send_html(cid, f"<b>⛔ Только для админов.</b> Ваш ID: <code>{uid}</code>")
+                return
+            if not args:
+                self.tg.send_html(
+                    cid,
+                    "<b>Использование:</b> <code>/addchat @username_канала</code> или <code>/addchat -1001234567890</code>\n"
+                    "Или просто <b>перешли мне любой пост из ТГК</b> — я сам найду и канал, и привязанную группу!",
+                )
+                return
+            ref: Any = args[0].strip()
+            try:
+                ref = int(ref)
+            except ValueError:
+                pass
+            rec = self.verify_and_register_chat(ref, follow_linked=True)
+            if rec and rec.get("can_write"):
+                self.tg.send_html(
+                    cid,
+                    f"<b>✅ Подключено: {html.escape(str(rec.get('title')))} (<code>{rec['chat_id']}</code>)</b>\n"
+                    f"Привязанная группа/ТГК тоже проверена! Список: /chats",
+                )
+            else:
+                why = (rec or {}).get("reason", "чат не найден или бот не админ")
+                self.tg.send_html(
+                    cid,
+                    f"<b>⚠️ Не удалось подключить <code>{html.escape(str(ref))}</code></b>\n"
+                    f"Причина: <code>{html.escape(str(why))}</code>",
+                )
             return
 
         if raw_cmd == "/check":
@@ -828,6 +908,7 @@ class EventBroadcasterBot:
             updates = self.tg.get_updates(offset=offset, timeout=25)
             for upd in updates:
                 offset = max(offset, int(upd.get("update_id", 0)) + 1)
+                log.info("Update #%s keys=%s", upd.get("update_id"), [k for k in upd.keys() if k != "update_id"])
                 try:
                     if "my_chat_member" in upd:
                         self.handle_my_chat_member(upd["my_chat_member"])
