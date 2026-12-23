@@ -1,0 +1,16 @@
+{
+  "bot_token": "PUT_YOUR_TELEGRAM_BOT_TOKEN_HERE",
+  "roblox_api_key": "PUT_YOUR_ROBLOX_OPEN_CLOUD_API_KEY_HERE",
+  "roblox_universe_id": "10780064076",
+  "roblox_datastore_name": "IssekaiTD_GlobalEvents_v1",
+  "game_url": "https://www.roblox.com/games/75491047518678",
+  "poll_interval_sec": 15,
+  "admin_user_ids": [],
+  "extra_chat_ids": [],
+  "notify_event_end": false,
+  "announce_on_startup": true,
+  "enable_weekend_schedule": true,
+  "push_token": "",
+  "listen_host": "0.0.0.0",
+  "port": 0
+}

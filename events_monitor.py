@@ -1,0 +1,293 @@
+"""Roblox Open Cloud DataStore poller + 1:1 UTC Weekend Schedule for Issekai Tower Defense."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import time
+import urllib.parse
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+from formatter import EVENT_META
+from storage import EventStateStore
+
+log = logging.getLogger("issekai_events_bot.monitor")
+
+
+def get_weekend_event_schedule(now_ts: int) -> Dict[str, Tuple[float, int]]:
+    """Exact 1:1 mirror of InventoryServer.lua getWeekendEventSchedule (UTC+0):
+    - Saturday UTC (weekday == 5 in Python, wday == 7 in Lua): x2 Global Coins
+    - Sunday UTC   (weekday == 6 in Python, wday == 1 in Lua): x2 Global Luck
+    """
+    utc_dt = dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc)
+    sec_into_day = utc_dt.hour * 3600 + utc_dt.minute * 60 + utc_dt.second
+    end_of_utc_day = now_ts + max(1, 86400 - sec_into_day)
+    out: Dict[str, Tuple[float, int]] = {
+        "coins": (1.0, 0),
+        "luck": (1.0, 0),
+        "xp": (1.0, 0),
+    }
+    if utc_dt.weekday() == 5:  # Saturday UTC
+        out["coins"] = (2.0, end_of_utc_day)
+    elif utc_dt.weekday() == 6:  # Sunday UTC
+        out["luck"] = (2.0, end_of_utc_day)
+    return out
+
+
+def merge_event(
+    man_mult: float,
+    man_end: int,
+    wk_mult: float,
+    wk_end: int,
+    now_ts: int,
+) -> Tuple[float, int, str]:
+    """Exact 1:1 mirror of InventoryServer.lua mergeEvent + source tracking."""
+    m_active = man_mult > 1.0 and man_end > now_ts
+    w_active = wk_mult > 1.0 and wk_end > now_ts
+    if m_active and w_active:
+        if man_mult > wk_mult:
+            return man_mult, man_end, "manual"
+        if wk_mult > man_mult:
+            return wk_mult, wk_end, "weekend"
+        if man_end >= wk_end:
+            return man_mult, man_end, "manual"
+        return wk_mult, wk_end, "weekend"
+    if m_active:
+        return man_mult, man_end, "manual"
+    if w_active:
+        return wk_mult, wk_end, "weekend"
+    return 1.0, 0, "none"
+
+
+class RobloxDataStoreClient:
+    """Reads IssekaiTD_GlobalEvents_v1 entries via Roblox Open Cloud DataStore API (v1 with v2 fallback)."""
+
+    def __init__(self, api_key: str, universe_id: str, datastore_name: str) -> None:
+        self.api_key = (api_key or "").strip()
+        self.universe_id = str(universe_id).strip()
+        self.datastore_name = str(datastore_name).strip()
+        self._session = requests.Session()
+        self._session.headers.update({"x-api-key": self.api_key})
+        self._use_v2 = False
+        self._last_err_log = 0.0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and not self.api_key.startswith("PUT_YOUR_"))
+
+    def _parse_entry_payload(self, raw: Any) -> Tuple[float, int]:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                return 1.0, 0
+        if isinstance(raw, dict):
+            # Cloud v2 wraps payload in {"value": {...}}
+            if "value" in raw and isinstance(raw["value"], dict):
+                raw = raw["value"]
+            try:
+                mult = float(raw.get("mult", 1) or 1)
+            except (TypeError, ValueError):
+                mult = 1.0
+            try:
+                end_time = int(float(raw.get("endTime", 0) or 0))
+            except (TypeError, ValueError):
+                end_time = 0
+            return mult, end_time
+        return 1.0, 0
+
+    def _fetch_v1(self, entry_key: str) -> Tuple[Optional[Tuple[float, int]], int]:
+        url = (
+            f"https://apis.roblox.com/datastores/v1/universes/{self.universe_id}"
+            f"/standard-datastores/datastore/entries/entry"
+        )
+        r = self._session.get(
+            url,
+            params={"datastoreName": self.datastore_name, "entryKey": entry_key},
+            timeout=12,
+        )
+        if r.status_code == 200:
+            try:
+                return self._parse_entry_payload(r.json()), 200
+            except Exception:
+                return self._parse_entry_payload(r.text), 200
+        if r.status_code == 404:
+            return (1.0, 0), 404
+        return None, r.status_code
+
+    def _fetch_v2(self, entry_key: str) -> Tuple[Optional[Tuple[float, int]], int]:
+        ds_enc = urllib.parse.quote(self.datastore_name, safe="")
+        key_enc = urllib.parse.quote(entry_key, safe="")
+        url = (
+            f"https://apis.roblox.com/cloud/v2/universes/{self.universe_id}"
+            f"/data-stores/{ds_enc}/entries/{key_enc}"
+        )
+        r = self._session.get(url, timeout=12)
+        if r.status_code == 200:
+            try:
+                return self._parse_entry_payload(r.json()), 200
+            except Exception:
+                return (1.0, 0), 200
+        if r.status_code == 404:
+            return (1.0, 0), 404
+        return None, r.status_code
+
+    def read_entry(self, entry_key: str) -> Optional[Tuple[float, int]]:
+        if not self.configured:
+            return (1.0, 0)
+        try:
+            if not self._use_v2:
+                val, code = self._fetch_v1(entry_key)
+                if val is not None:
+                    return val
+                if code in (401, 403):
+                    # Try Cloud v2 endpoint automatically in case API key uses v2 scopes
+                    val2, code2 = self._fetch_v2(entry_key)
+                    if val2 is not None:
+                        self._use_v2 = True
+                        log.info("Switched to Roblox Open Cloud DataStore v2 API")
+                        return val2
+                    self._log_throttled(f"Roblox Open Cloud auth error on {entry_key}: v1={code}, v2={code2}")
+                    return None
+                self._log_throttled(f"Roblox DataStore v1 HTTP {code} on {entry_key}")
+                return None
+            else:
+                val2, code2 = self._fetch_v2(entry_key)
+                if val2 is not None:
+                    return val2
+                self._log_throttled(f"Roblox DataStore v2 HTTP {code2} on {entry_key}")
+                return None
+        except Exception as e:
+            self._log_throttled(f"Roblox DataStore request failed ({entry_key}): {e}")
+            return None
+
+    def _log_throttled(self, msg: str) -> None:
+        now = time.time()
+        if now - self._last_err_log >= 60.0:
+            self._last_err_log = now
+            log.warning(msg)
+
+
+class GlobalEventTracker:
+    """Computes effective global events (Coins / Luck / XP) and emits deduplicated start/update/end events."""
+
+    def __init__(
+        self,
+        state_store: EventStateStore,
+        ds_client: Optional[RobloxDataStoreClient],
+        enable_weekend_schedule: bool = True,
+        announce_on_startup: bool = True,
+    ) -> None:
+        self.state_store = state_store
+        self.ds_client = ds_client
+        self.enable_weekend_schedule = enable_weekend_schedule
+        self.announce_on_startup = announce_on_startup
+        self._manual_cache: Dict[str, Tuple[float, int]] = {
+            "coins": (1.0, 0),
+            "luck": (1.0, 0),
+            "xp": (1.0, 0),
+        }
+        self._first_poll_done = False
+
+    def ingest_manual_push(self, kind: str, mult: float, end_time: int) -> None:
+        if kind not in EVENT_META:
+            return
+        self._manual_cache[kind] = (float(mult), int(end_time))
+
+    def poll_datastore(self) -> None:
+        if not self.ds_client or not self.ds_client.configured:
+            return
+        for kind, meta in EVENT_META.items():
+            res = self.ds_client.read_entry(meta["datastore_key"])
+            if res is not None:
+                self._manual_cache[kind] = res
+
+    def get_effective_map(self, now_ts: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
+        now = int(now_ts if now_ts is not None else time.time())
+        wk = get_weekend_event_schedule(now) if self.enable_weekend_schedule else {
+            "coins": (1.0, 0),
+            "luck": (1.0, 0),
+            "xp": (1.0, 0),
+        }
+        out: Dict[str, Dict[str, Any]] = {}
+        for kind in ("coins", "luck", "xp"):
+            man_m, man_e = self._manual_cache.get(kind, (1.0, 0))
+            wk_m, wk_e = wk.get(kind, (1.0, 0))
+            eff_m, eff_e, src = merge_event(man_m, man_e, wk_m, wk_e, now)
+            out[kind] = {
+                "kind": kind,
+                "mult": eff_m,
+                "end_time": eff_e,
+                "active": bool(eff_m > 1.0 and eff_e > now),
+                "source": src,
+            }
+        return out
+
+    def evaluate_transitions(
+        self, now_ts: Optional[int] = None
+    ) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Dict[str, Any]]]:
+        """Returns (started_or_updated_events, ended_event_kinds, current_effective_map)."""
+        now = int(now_ts if now_ts is not None else time.time())
+        current = self.get_effective_map(now)
+        started_or_updated: List[Dict[str, Any]] = []
+        ended_kinds: List[str] = []
+
+        for kind in ("coins", "luck", "xp"):
+            cur = current[kind]
+            prev = self.state_store.get_event(kind)
+            prev_active = bool(prev.get("active", False))
+            prev_mult = float(prev.get("mult", 1.0) or 1.0)
+            prev_end = int(prev.get("end_time", 0) or 0)
+            prev_announced = bool(prev.get("announced", False))
+
+            if cur["active"]:
+                should_announce = False
+                change_kind = "started"
+
+                if not prev_active or not prev_announced:
+                    # Active now, wasn't announced yet
+                    if self._first_poll_done or self.announce_on_startup:
+                        should_announce = True
+                        change_kind = "started"
+                else:
+                    if abs(cur["mult"] - prev_mult) > 1e-6:
+                        should_announce = True
+                        change_kind = "upgraded" if cur["mult"] > prev_mult else "started"
+                    elif (cur["end_time"] - prev_end) > 120:
+                        should_announce = True
+                        change_kind = "extended"
+
+                self.state_store.set_event(
+                    kind,
+                    {
+                        "active": True,
+                        "mult": cur["mult"],
+                        "end_time": cur["end_time"],
+                        "source": cur["source"],
+                        "announced": True,
+                        "updated_at": now,
+                    },
+                )
+                if should_announce:
+                    ev = dict(cur)
+                    ev["change"] = change_kind
+                    started_or_updated.append(ev)
+            else:
+                if prev_active:
+                    ended_kinds.append(kind)
+                    self.state_store.set_event(
+                        kind,
+                        {
+                            "active": False,
+                            "mult": 1.0,
+                            "end_time": 0,
+                            "source": "none",
+                            "announced": False,
+                            "updated_at": now,
+                        },
+                    )
+
+        self._first_poll_done = True
+        return started_or_updated, ended_kinds, current
