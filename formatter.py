@@ -12,6 +12,9 @@ EMOJI_COINS_ID = "5224257782013769471"
 EMOJI_XP_ID = "5256239066277500042"
 EMOJI_TIME_ID = "5458640241915084025"
 EMOJI_GAME_ID = "5453921696354419743"
+EMOJI_PEOPLE_ID = "5323307196807653127"
+EMOJI_FIRE_ID = "5256047523620995497"
+EMOJI_ROCKET_ID = "5386587930686939199"
 
 EVENT_META: Dict[str, Dict[str, str]] = {
     "luck": {
@@ -310,14 +313,17 @@ def format_player_dashboard(
     """Rich compact player card shown in private chat (with attached notification photo + play link)."""
     tm = tg_emoji(EMOJI_TIME_ID, "⏳", use_custom_emoji)
     gm = tg_emoji(EMOJI_GAME_ID, "⚔️", use_custom_emoji)
+    ppl = tg_emoji(EMOJI_PEOPLE_ID, "👥", use_custom_emoji)
+    fire = tg_emoji(EMOJI_FIRE_ID, "🔥", use_custom_emoji)
+    rkt = tg_emoji(EMOJI_ROCKET_ID, "🚀", use_custom_emoji)
     online_str = f"{online_playing:,}".replace(",", " ") if online_playing is not None else "—"
 
     lines: List[str] = [
         f"<b>{gm} ISSEKAI TOWER DEFENSE</b>",
         "",
-        f"<b>👥 Онлайн в игре: {online_str}</b>",
+        f"<b>{ppl} Онлайн в игре: {online_str}</b>",
         "",
-        "<b>🔥 Текущие эвенты:</b>",
+        f"<b>{fire} Текущие эвенты:</b>",
     ]
 
     any_active = False
@@ -343,11 +349,11 @@ def format_player_dashboard(
         rem_upd = upd_end - now_ts
         lines.append("")
         if upd_state == "active" and rem_upd > 0:
-            lines.append(f"<b>🎉 Обнова{title_part} уже идёт! До конца: {tm} {fmt_countdown_ru(rem_upd)}</b>")
+            lines.append(f"<b>{rkt} Обнова{title_part} уже идёт! До конца: {tm} {fmt_countdown_ru(rem_upd)}</b>")
         elif rem_upd > 0:
-            lines.append(f"<b>🚀 До обновы{title_part}: {tm} {fmt_countdown_ru(rem_upd)}</b>")
+            lines.append(f"<b>{rkt} До обновы{title_part}: {tm} {fmt_countdown_ru(rem_upd)}</b>")
         else:
-            lines.append(f"<b>🎉 Обновление{title_part} уже вышло!</b>")
+            lines.append(f"<b>{rkt} Обновление{title_part} уже вышло!</b>")
 
     return "\n".join(lines)
 
