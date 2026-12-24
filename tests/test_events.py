@@ -218,9 +218,9 @@ class TestIssekaiEventsBot(unittest.TestCase):
         self.assertIsNone(err_clr)
         self.assertEqual(ts_clr, 0)
 
-        # Countdown formatting
-        self.assertEqual(fmt_countdown_ru(2 * 86400 + 3 * 3600 + 15 * 60), "2 дн. 3 ч. 15 мин.")
-        self.assertEqual(fmt_countdown_ru(7830), "2:10:30")
+        # Countdown formatting (natural Russian pluralization)
+        self.assertEqual(fmt_countdown_ru(2 * 86400 + 3 * 3600 + 15 * 60), "2 дня и 3 часа")
+        self.assertEqual(fmt_countdown_ru(7830), "2 часа и 10 минут")
 
         # Dashboard formatting
         dash = format_player_dashboard(
@@ -230,11 +230,12 @@ class TestIssekaiEventsBot(unittest.TestCase):
             update_timer={"end_time": now + 90000, "title": "Новогодний Рейд"},
             use_custom_emoji=False,
         )
-        self.assertIn("128", dash)
-        self.assertIn("Х2 УДАЧИ", dash)
+        self.assertIn("128 игроков", dash)
+        self.assertIn("Х2 Удача", dash)
         self.assertIn("1:01:05", dash)
+        self.assertIn("<blockquote>", dash)
         self.assertIn("Новогодний Рейд", dash)
-        self.assertIn("1 дн. 1 ч. 0 мин.", dash)
+        self.assertIn("1 день и 1 час", dash)
 
         with tempfile.TemporaryDirectory() as tmp:
             settings = BotSettingsStore(os.path.join(tmp, "settings.json"))
@@ -324,11 +325,11 @@ class TestIssekaiEventsBot(unittest.TestCase):
             })
             self.assertEqual(bot.settings.get_event_photo(), "new_hd_photo_id")
 
-            # 3) Regular player writes in DM -> gets Photo + Online (77) + Events + Update Timer + Play Button
+            # 3) Regular player writes in DM -> gets Photo + Online (77 игроков) + Events + Update Timer + Play Button
             bot.handle_message({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/start"})
             self.assertEqual(sent[-1][0], "sendPhoto")
             self.assertEqual(sent[-1][2], "new_hd_photo_id")
-            self.assertIn("Онлайн в игре: 77", sent[-1][3])
+            self.assertIn("Онлайн: <b>77 игроков</b>", sent[-1][3])
             self.assertIn("Christmas Raid", sent[-1][3])
             self.assertEqual(sent[-1][4]["inline_keyboard"][0][0]["url"], bot.game_url)
 
@@ -376,11 +377,11 @@ class TestIssekaiEventsBot(unittest.TestCase):
         self.assertEqual(evs[1]["title"], "2027 EVENT (PART 2)!")
 
         dash = format_player_dashboard(50, {}, now, evs, use_custom_emoji=False)
-        self.assertIn("До обновления:", dash)
-        self.assertIn("============================", dash)
-        self.assertIn("1) <b>2027 EVENT (PART 1)!</b>", dash)
-        self.assertIn("2) <b>2027 EVENT (PART 2)!</b>", dash)
-        self.assertIn("- ⏳ 1 дн. 4 ч. 0 мин.", dash)
+        self.assertIn("50 игроков", dash)
+        self.assertIn("Активных событий нет", dash)
+        self.assertIn("<blockquote><b>🚀 2027 EVENT (PART 1)!</b>", dash)
+        self.assertIn("<blockquote><b>🚀 2027 EVENT (PART 2)!</b>", dash)
+        self.assertIn("До обновления — <b>1 день и 4 часа</b>", dash)
 
         # Currently running Roblox event
         running_only = [
@@ -394,9 +395,10 @@ class TestIssekaiEventsBot(unittest.TestCase):
         picked_active = RobloxGameStatsClient.extract_roblox_events(running_only, now)
         self.assertEqual(len(picked_active), 1)
         self.assertEqual(picked_active[0]["state"], "active")
-        dash2 = format_player_dashboard(50, {}, now, picked_active, use_custom_emoji=False)
-        self.assertIn("1) <b>New Year Raid</b>", dash2)
-        self.assertIn("идёт сейчас", dash2)
+        dash2 = format_player_dashboard(1, {}, now, picked_active, use_custom_emoji=False)
+        self.assertIn("1 игрок", dash2)
+        self.assertIn("<blockquote><b>🚀 New Year Raid</b>", dash2)
+        self.assertIn("Идёт сейчас", dash2)
 
 
 if __name__ == "__main__":

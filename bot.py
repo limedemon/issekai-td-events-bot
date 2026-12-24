@@ -28,6 +28,7 @@ except ImportError:
 
 from events_monitor import GlobalEventTracker, RobloxDataStoreClient, RobloxGameStatsClient
 from formatter import (
+    EMOJI_FIRE_ID,
     EVENT_META,
     build_admin_panel_keyboard,
     build_play_keyboard,
@@ -37,6 +38,7 @@ from formatter import (
     format_player_dashboard,
     format_status_message,
     parse_update_timer_input,
+    tg_emoji,
 )
 from storage import (
     ActiveMessagesStore,
@@ -249,6 +251,8 @@ def _is_custom_emoji_error(res: Dict[str, Any]) -> bool:
             "tg-emoji",
             "icon_custom_emoji",
             "button_icon",
+            "button_style",
+            "style",
             "document_invalid",
         )
     )
@@ -650,8 +654,18 @@ class EventBroadcasterBot:
 
         text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=self.tg.custom_emoji_text_ok)
         fb_text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=False)
-        kb = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok, include_refresh=True)
-        fb_kb = build_play_keyboard(self.game_url, use_custom_emoji=False, include_refresh=True)
+        kb = build_play_keyboard(
+            self.game_url,
+            use_custom_emoji=self.tg.custom_emoji_btn_ok,
+            include_refresh=True,
+            play_label="Играть",
+        )
+        fb_kb = build_play_keyboard(
+            self.game_url,
+            use_custom_emoji=False,
+            include_refresh=True,
+            play_label="Играть",
+        )
 
         photo_id = self.settings.get_event_photo()
         if photo_id:
@@ -696,6 +710,7 @@ class EventBroadcasterBot:
             active_map=eff,
             update_timer=effective_timer,
             now_ts=now_ts,
+            use_custom_emoji=self.tg.custom_emoji_text_ok,
         )
         kb = build_admin_panel_keyboard(has_photo=has_photo, has_manual_timer=bool(manual_timer))
         return txt, kb
@@ -708,11 +723,11 @@ class EventBroadcasterBot:
         all_chats = self.targets.list_all()
         if not all_chats:
             return (
-                "<b>📭 Пока нет подключённых групп и ТГК.</b>\n"
-                "Добавьте бота в группу или админом в канал (с правом постить), "
-                "либо просто <b>перешлите сюда любой пост из ТГК</b>!"
+                "<b>📋 Подключённые чаты и ТГК</b>\n\n"
+                "<blockquote>Пока ничего не подключено.\n"
+                "Добавь бота в группу или админом в канал — либо просто <b>перешли сюда пост из ТГК</b>!</blockquote>"
             )
-        lines = [f"<b>📋 Подключённые чаты и ТГК ({len(all_chats)}):</b>", ""]
+        rows: List[str] = []
         active_cnt = 0
         for rec in all_chats:
             is_on = bool(rec.get("enabled") and rec.get("can_write") and not rec.get("muted"))
@@ -722,13 +737,14 @@ class EventBroadcasterBot:
             kind_lbl = "ТГК" if rec.get("type") == "channel" else "Группа"
             title = html.escape(str(rec.get("title") or rec.get("chat_id")))
             uname = f" (@{html.escape(str(rec['username']))})" if rec.get("username") else ""
-            lines.append(f"{badge} <b>[{kind_lbl}]</b> {title}{uname} — <code>{rec['chat_id']}</code>")
-        lines.extend([
+            rows.append(f"{badge} <b>[{kind_lbl}]</b> {title}{uname}\n<code>{rec['chat_id']}</code>")
+        return "\n".join([
+            f"<b>📋 Подключённые чаты и ТГК ({len(all_chats)})</b>",
             "",
-            f"<b>Активных для рассылки: {active_cnt}</b>",
-            f"<b>Живых таймеров в работе: {len(self.active_msgs.list_all())}</b>",
+            "<blockquote>" + "\n".join(rows) + "</blockquote>",
+            "",
+            f"Активных для рассылки: <b>{active_cnt}</b> · Живых таймеров: <b>{len(self.active_msgs.list_all())}</b>",
         ])
-        return "\n".join(lines)
 
     def _send_event_to_chat(
         self,
@@ -992,14 +1008,24 @@ class EventBroadcasterBot:
             )
             return
 
+        fire_em = tg_emoji(EMOJI_FIRE_ID, "📢", self.tg.custom_emoji_text_ok)
         if custom_note:
-            header = f"<b>📢 Общий сбор</b> <i>({caller_lbl})</i>\n{html.escape(custom_note)}"
+            header = f"<b>{fire_em} Общий сбор</b> <i>({caller_lbl})</i>\n<blockquote>{html.escape(custom_note)}</blockquote>"
+            fb_header = f"<b>📢 Общий сбор</b> <i>({caller_lbl})</i>\n<blockquote>{html.escape(custom_note)}</blockquote>"
         else:
-            header = f"<b>📢 Общий сбор!</b> <i>({caller_lbl})</i>"
+            header = f"<b>{fire_em} Общий сбор!</b> <i>({caller_lbl})</i>"
+            fb_header = f"<b>📢 Общий сбор!</b> <i>({caller_lbl})</i>"
 
         # 1st batch of invisible mentions goes directly into the single clean visible announcement!
         main_text = f"{header}{chunks[0]}"
-        self.tg.send_html(cid, main_text, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+        fb_main = f"{fb_header}{chunks[0]}"
+        self.tg.send_html(
+            cid,
+            main_text,
+            fallback_text=fb_main,
+            reply_to_message_id=reply_to_id,
+            message_thread_id=thread_id,
+        )
 
         # Extra batches (>5 members): send tiny ping carriers and auto-delete them right away so chat stays 100% clean!
         if len(chunks) > 1:
@@ -1210,9 +1236,9 @@ class EventBroadcasterBot:
             self.tg.send_html(
                 cid,
                 format_status_message(eff, now_ts, self.tracker.enable_weekend_schedule, self.tg.custom_emoji_text_ok),
-                reply_markup=build_play_keyboard(self.game_url, self.tg.custom_emoji_btn_ok),
+                reply_markup=build_play_keyboard(self.game_url, self.tg.custom_emoji_btn_ok, play_label="Играть"),
                 fallback_text=format_status_message(eff, now_ts, self.tracker.enable_weekend_schedule, False),
-                fallback_markup=build_play_keyboard(self.game_url, False),
+                fallback_markup=build_play_keyboard(self.game_url, False, play_label="Играть"),
                 message_thread_id=thread_id,
             )
             return
@@ -1357,7 +1383,12 @@ class EventBroadcasterBot:
             eff = self.tracker.get_effective_map(now_ts)
             upd_events = self._get_effective_update_events(force_roblox=True)
             text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=self.tg.custom_emoji_text_ok)
-            kb = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok, include_refresh=True)
+            kb = build_play_keyboard(
+                self.game_url,
+                use_custom_emoji=self.tg.custom_emoji_btn_ok,
+                include_refresh=True,
+                play_label="Играть",
+            )
             if mid:
                 if is_photo_msg:
                     res = self.tg.edit_caption(cid, mid, text, reply_markup=kb)

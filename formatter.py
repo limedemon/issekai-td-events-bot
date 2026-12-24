@@ -61,15 +61,53 @@ def fmt_hms(seconds: int) -> str:
     return f"{hours}:{mins:02d}:{secs:02d}"
 
 
+def _ru_plural(n: int, form1: str, form2: str, form5: str) -> str:
+    n_abs = abs(int(n))
+    n100 = n_abs % 100
+    n10 = n_abs % 10
+    if 11 <= n100 <= 19:
+        return form5
+    if n10 == 1:
+        return form1
+    if 2 <= n10 <= 4:
+        return form2
+    return form5
+
+
+def fmt_players_ru(count: Optional[int]) -> str:
+    if count is None:
+        return "—"
+    c = max(0, int(count))
+    num_s = f"{c:,}".replace(",", " ")
+    return f"{num_s} {_ru_plural(c, 'игрок', 'игрока', 'игроков')}"
+
+
 def fmt_countdown_ru(seconds: int) -> str:
-    """Formats long countdowns cleanly: `3 дн. 14 ч. 25 мин.` for >=24h, or `H:MM:SS` for <24h."""
+    """Formats countdown in natural Russian: `1 день и 4 часа`, `5 часов и 20 минут`, `12 минут`."""
     sec = max(0, int(seconds))
-    if sec >= 86400:
-        days, rem = divmod(sec, 86400)
-        hours, rem = divmod(rem, 3600)
-        mins = rem // 60
-        return f"{days} дн. {hours} ч. {mins} мин."
-    return fmt_hms(sec)
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+
+    parts: List[str] = []
+    if days > 0:
+        parts.append(f"{days} {_ru_plural(days, 'день', 'дня', 'дней')}")
+        if hours > 0:
+            parts.append(f"{hours} {_ru_plural(hours, 'час', 'часа', 'часов')}")
+        elif mins > 0:
+            parts.append(f"{mins} {_ru_plural(mins, 'минута', 'минуты', 'минут')}")
+    elif hours > 0:
+        parts.append(f"{hours} {_ru_plural(hours, 'час', 'часа', 'часов')}")
+        if mins > 0:
+            parts.append(f"{mins} {_ru_plural(mins, 'минута', 'минуты', 'минут')}")
+    elif mins > 0:
+        parts.append(f"{mins} {_ru_plural(mins, 'минута', 'минуты', 'минут')}")
+    else:
+        parts.append("меньше минуты")
+
+    if len(parts) == 2:
+        return f"{parts[0]} и {parts[1]}"
+    return parts[0]
 
 
 def parse_update_timer_input(
@@ -217,22 +255,24 @@ def build_play_keyboard(
     game_url: str,
     use_custom_emoji: bool = True,
     include_refresh: bool = False,
+    play_label: str = "Зайти в игру",
 ) -> Optional[Dict[str, Any]]:
     rows: List[List[Dict[str, Any]]] = []
     if game_url:
         if use_custom_emoji:
-            # Telegram Bot API 9.4+ supports icon_custom_emoji_id on InlineKeyboardButton
+            # Telegram Bot API 9.4+: icon_custom_emoji_id + primary blue button style
             rows.append(
                 [
                     {
-                        "text": "Зайти в игру",
+                        "text": play_label,
                         "url": game_url,
                         "icon_custom_emoji_id": EMOJI_GAME_ID,
+                        "style": "primary",
                     }
                 ]
             )
         else:
-            rows.append([{"text": "🎮 Зайти в игру 🎮", "url": game_url}])
+            rows.append([{"text": f"🎮 {play_label}", "url": game_url}])
     if include_refresh:
         rows.append([{"text": "🔄 Обновить", "callback_data": "player:refresh"}])
     if not rows:
@@ -271,8 +311,12 @@ def format_status_message(
     use_custom_emoji: bool = True,
 ) -> str:
     tm = tg_emoji(EMOJI_TIME_ID, "⏳", use_custom_emoji)
-    lines = ["<b>АКТИВНЫЕ ГЛОБАЛЬНЫЕ ЭВЕНТЫ</b>", ""]
-    any_active = False
+    gm = tg_emoji(EMOJI_GAME_ID, "⚔️", use_custom_emoji)
+    fire = tg_emoji(EMOJI_FIRE_ID, "🔥", use_custom_emoji)
+
+    lines: List[str] = [f"<b>{gm} Issekai Tower Defense</b>"]
+
+    active_rows: List[str] = []
     for kind in ("luck", "coins", "xp"):
         meta = EVENT_META[kind]
         em = tg_emoji(meta["emoji_id"], meta["fallback"], use_custom_emoji)
@@ -280,26 +324,26 @@ def format_status_message(
         mult = float(ev.get("mult", 1.0))
         end_ts = int(ev.get("end_time", 0))
         if mult > 1.0 and end_ts > now_ts:
-            any_active = True
             rem = end_ts - now_ts
-            lines.append(
-                f"<b>{em} {fmt_mult_ru(mult)} {meta['genitive']} — {tm} {fmt_hms(rem)}</b>"
+            active_rows.append(
+                f"{em} <b>{fmt_mult_ru(mult)} {meta['genitive']}</b> — {tm} <b>{fmt_hms(rem)}</b>"
             )
-        else:
-            lines.append(f"<b>{em} {meta['short_ru']}: не активен</b>")
 
-    if not any_active:
-        lines.extend(["", "<b>Сейчас активных эвентов нет.</b>"])
+    if active_rows:
+        lines.append("")
+        lines.append(f"<blockquote><b>{fire} Активные события</b>\n" + "\n".join(active_rows) + "</blockquote>")
+    else:
+        lines.append(f"{fire} Активных событий сейчас нет")
 
     if weekend_enabled:
         em_c = tg_emoji(EMOJI_COINS_ID, "🪙", use_custom_emoji)
         em_l = tg_emoji(EMOJI_LUCK_ID, "🍀", use_custom_emoji)
-        lines.extend([
-            "",
-            "<b>Расписание выходных (UTC+0):</b>",
-            f"<b>• Суббота: {em_c} Х2 МОНЕТ</b>",
-            f"<b>• Воскресенье: {em_l} Х2 УДАЧИ</b>",
-        ])
+        lines.append("")
+        lines.append(
+            "<blockquote><b>Расписание выходных (UTC+0)</b>\n"
+            f"{em_c} Суббота — <b>Х2 Монеты</b>\n"
+            f"{em_l} Воскресенье — <b>Х2 Удача</b></blockquote>"
+        )
     return "\n".join(lines)
 
 
@@ -310,23 +354,19 @@ def format_player_dashboard(
     update_timer: Any = None,
     use_custom_emoji: bool = True,
 ) -> str:
-    """Rich compact player card shown in private chat (with attached notification photo + play link)."""
+    """Sleek native-Telegram player card with custom emojis & <blockquote> update cards."""
     tm = tg_emoji(EMOJI_TIME_ID, "⏳", use_custom_emoji)
     gm = tg_emoji(EMOJI_GAME_ID, "⚔️", use_custom_emoji)
     ppl = tg_emoji(EMOJI_PEOPLE_ID, "👥", use_custom_emoji)
     fire = tg_emoji(EMOJI_FIRE_ID, "🔥", use_custom_emoji)
     rkt = tg_emoji(EMOJI_ROCKET_ID, "🚀", use_custom_emoji)
-    online_str = f"{online_playing:,}".replace(",", " ") if online_playing is not None else "—"
 
     lines: List[str] = [
-        f"<b>{gm} ISSEKAI TOWER DEFENSE</b>",
-        "",
-        f"<b>{ppl} Онлайн в игре: {online_str}</b>",
-        "",
-        f"<b>{fire} Текущие эвенты:</b>",
+        f"<b>{gm} Issekai Tower Defense</b>",
+        f"{ppl} Онлайн: <b>{fmt_players_ru(online_playing)}</b>",
     ]
 
-    any_active = False
+    active_rows: List[str] = []
     for kind in ("luck", "coins", "xp"):
         meta = EVENT_META[kind]
         em = tg_emoji(meta["emoji_id"], meta["fallback"], use_custom_emoji)
@@ -334,12 +374,14 @@ def format_player_dashboard(
         mult = float(ev.get("mult", 1.0))
         end_ts = int(ev.get("end_time", 0))
         if mult > 1.0 and end_ts > now_ts:
-            any_active = True
             rem = end_ts - now_ts
-            lines.append(f"<b>{em} {fmt_mult_ru(mult)} {meta['genitive']} — {tm} {fmt_hms(rem)}</b>")
+            active_rows.append(f"{em} <b>{fmt_mult_ru(mult)} {meta['short_ru']}</b> — {tm} <b>{fmt_hms(rem)}</b>")
 
-    if not any_active:
-        lines.append("<b>• Сейчас активных эвентов нет</b>")
+    if active_rows:
+        lines.append(f"{fire} <b>Активные события:</b>")
+        lines.extend(active_rows)
+    else:
+        lines.append(f"{fire} Активных событий нет")
 
     # Normalize update_timer into a list of 0..N Roblox/manual update events
     events_list: List[Dict[str, Any]] = []
@@ -349,21 +391,19 @@ def format_player_dashboard(
         events_list = [update_timer]
 
     if events_list:
-        sep = "============================"
-        lines.extend(["", f"<b>{rkt} До обновления:</b>", sep])
-        for idx, ev_item in enumerate(events_list[:6], start=1):
+        lines.append("")
+        for ev_item in events_list[:5]:
             upd_end = int(ev_item["end_time"])
             upd_title = html.escape(str(ev_item.get("title") or "Обновление").strip())
             upd_state = str(ev_item.get("state") or "upcoming")
             rem_upd = upd_end - now_ts
-            lines.append(f"{idx}) <b>{upd_title}</b>")
             if upd_state == "active" and rem_upd > 0:
-                lines.append(f"- {tm} идёт сейчас (до конца: {fmt_countdown_ru(rem_upd)})")
+                sub = f"{tm} Идёт сейчас — до конца <b>{fmt_countdown_ru(rem_upd)}</b>"
             elif rem_upd > 0:
-                lines.append(f"- {tm} {fmt_countdown_ru(rem_upd)}")
+                sub = f"{tm} До обновления — <b>{fmt_countdown_ru(rem_upd)}</b>"
             else:
-                lines.append(f"- {tm} уже вышло!")
-            lines.append(sep)
+                sub = f"{tm} <b>Обновление уже вышло!</b>"
+            lines.append(f"<blockquote><b>{rkt} {upd_title}</b>\n{sub}</blockquote>")
 
     return "\n".join(lines)
 
@@ -377,8 +417,14 @@ def format_admin_panel_text(
     active_map: Dict[str, Dict[str, Any]],
     update_timer: Optional[Dict[str, Any]],
     now_ts: int,
+    use_custom_emoji: bool = True,
 ) -> str:
-    online_str = f"{online_playing:,}".replace(",", " ") if online_playing is not None else "—"
+    gm = tg_emoji(EMOJI_GAME_ID, "👑", use_custom_emoji)
+    ppl = tg_emoji(EMOJI_PEOPLE_ID, "👥", use_custom_emoji)
+    fire = tg_emoji(EMOJI_FIRE_ID, "🔥", use_custom_emoji)
+    rkt = tg_emoji(EMOJI_ROCKET_ID, "🚀", use_custom_emoji)
+    tm = tg_emoji(EMOJI_TIME_ID, "⏳", use_custom_emoji)
+
     photo_str = "✅ Установлено" if has_photo else "❌ Не задано"
 
     if update_timer and int(update_timer.get("end_time") or 0) > 0:
@@ -386,15 +432,15 @@ def format_admin_panel_text(
         title = html.escape(str(update_timer.get("title") or "").strip())
         upd_state = str(update_timer.get("state") or "upcoming")
         t_suffix = f" ({title})" if title else ""
-        src_lbl = " [Roblox Event]" if update_timer.get("source") == "roblox" else " [вручную]"
+        src_lbl = " · Roblox" if update_timer.get("source") == "roblox" else " · вручную"
         if upd_state == "active" and rem > 0:
             upd_str = f"идёт сейчас, до конца {fmt_countdown_ru(rem)}{t_suffix}{src_lbl}"
         elif rem > 0:
             upd_str = f"через {fmt_countdown_ru(rem)}{t_suffix}{src_lbl}"
         else:
-            upd_str = f"уже наступило{t_suffix}{src_lbl}"
+            upd_str = f"уже вышло{t_suffix}{src_lbl}"
     else:
-        upd_str = "❌ Нет запланированного Roblox-эвента"
+        upd_str = "нет запланированных"
 
     active_evs: List[str] = []
     for kind in ("luck", "coins", "xp"):
@@ -403,20 +449,22 @@ def format_admin_panel_text(
         end_ts = int(ev.get("end_time", 0))
         if mult > 1.0 and end_ts > now_ts:
             meta = EVENT_META[kind]
-            active_evs.append(f"{meta['fallback']} {fmt_mult_ru(mult)} {meta['short_ru']} ({fmt_hms(end_ts - now_ts)})")
+            em = tg_emoji(meta["emoji_id"], meta["fallback"], use_custom_emoji)
+            active_evs.append(f"{em} {fmt_mult_ru(mult)} {meta['short_ru']} ({fmt_hms(end_ts - now_ts)})")
     ev_str = ", ".join(active_evs) if active_evs else "нет"
 
     return "\n".join([
-        "<b>👑 Админ-панель Issekai Tower Defense</b>",
+        f"<b>{gm} Админ-панель · Issekai TD</b>",
         "",
-        f"• <b>Онлайн игры:</b> {online_str}",
-        f"• <b>Эвенты сейчас:</b> {ev_str}",
-        f"• <b>Таймер до обновы:</b> {upd_str}",
-        f"• <b>Фото уведомления:</b> {photo_str}",
-        f"• <b>Чаты/ТГК для рассылки:</b> {active_targets_count} актив. / {total_targets_count} всего",
-        f"• <b>Живых таймеров:</b> {live_timers_count}",
+        "<blockquote>"
+        f"{ppl} Онлайн: <b>{fmt_players_ru(online_playing)}</b>\n"
+        f"{fire} События: <b>{ev_str}</b>\n"
+        f"{rkt} Обнова: <b>{upd_str}</b>\n"
+        f"🖼 Фото: <b>{photo_str}</b>\n"
+        f"📡 Чаты и ТГК: <b>{active_targets_count}</b> актив. (всего {total_targets_count}) · {tm} <b>{live_timers_count}</b>"
+        "</blockquote>",
         "",
-        "<i>Совет: чтобы подключить ТГК и его группу — просто перешли сюда любой пост из канала.</i>",
+        "<i>Перешли сюда любой пост из ТГК — бот сам подключит канал и привязанную группу.</i>",
     ])
 
 
