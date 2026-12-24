@@ -26,14 +26,25 @@ try:
 except ImportError:
     pass
 
-from events_monitor import GlobalEventTracker, RobloxDataStoreClient
+from events_monitor import GlobalEventTracker, RobloxDataStoreClient, RobloxGameStatsClient
 from formatter import (
     EVENT_META,
+    build_admin_panel_keyboard,
     build_play_keyboard,
+    fmt_countdown_ru,
+    format_admin_panel_text,
     format_event_post,
+    format_player_dashboard,
     format_status_message,
+    parse_update_timer_input,
 )
-from storage import ActiveMessagesStore, ChatMembersStore, EventStateStore, TargetStore
+from storage import (
+    ActiveMessagesStore,
+    BotSettingsStore,
+    ChatMembersStore,
+    EventStateStore,
+    TargetStore,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
@@ -42,6 +53,7 @@ TARGETS_PATH = os.path.join(DATA_DIR, "targets.json")
 STATE_PATH = os.path.join(DATA_DIR, "event_state.json")
 ACTIVE_MSGS_PATH = os.path.join(DATA_DIR, "active_messages.json")
 MEMBERS_PATH = os.path.join(DATA_DIR, "members.json")
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 
 PING_CHUNK_SIZE = 5  # Telegram notifies up to 5 mentioned users per single message
 PING_COOLDOWN_SEC = 30
@@ -97,6 +109,7 @@ def load_config() -> Dict[str, Any]:
         "push_token": "",
         "listen_host": "0.0.0.0",
         "port": 0,
+        "tz_offset_hours": 3,
     }
     if os.path.exists(CONFIG_PATH):
         try:
@@ -133,6 +146,11 @@ def load_config() -> Dict[str, Any]:
     if os.environ.get("PORT"):
         try:
             cfg["port"] = int(os.environ["PORT"])
+        except ValueError:
+            pass
+    if os.environ.get("TZ_OFFSET_HOURS"):
+        try:
+            cfg["tz_offset_hours"] = max(-12, min(14, int(os.environ["TZ_OFFSET_HOURS"])))
         except ValueError:
             pass
     if os.environ.get("ADMIN_USER_IDS") is not None and os.environ.get("ADMIN_USER_IDS") != "":
@@ -341,6 +359,57 @@ class TelegramClient:
             return res
         return {"ok": False, "error_code": 429, "description": "Rate limit exceeded"}
 
+    def send_photo(
+        self,
+        chat_id: int,
+        photo: str,
+        caption: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        fallback_caption: Optional[str] = None,
+        fallback_markup: Optional[Dict[str, Any]] = None,
+        reply_to_message_id: Optional[int] = None,
+        message_thread_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "photo": photo,
+            "caption": caption,
+            "parse_mode": "HTML",
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        if reply_to_message_id:
+            payload["reply_to_message_id"] = int(reply_to_message_id)
+            payload["allow_sending_without_reply"] = True
+        if message_thread_id:
+            payload["message_thread_id"] = int(message_thread_id)
+
+        for _ in range(3):
+            res = self.call("sendPhoto", payload, timeout=25)
+            if res.get("ok"):
+                return res
+            code = int(res.get("error_code") or 0)
+            if code == 429:
+                retry_after = int(((res.get("parameters") or {}).get("retry_after")) or 2)
+                log.warning("Telegram 429 on sendPhoto chat %s, sleeping %ss", chat_id, retry_after)
+                time.sleep(min(retry_after + 0.5, 30.0))
+                continue
+            if _is_custom_emoji_error(res):
+                changed = False
+                if fallback_markup is not None and payload.get("reply_markup") != fallback_markup:
+                    self.custom_emoji_btn_ok = False
+                    payload["reply_markup"] = fallback_markup
+                    changed = True
+                if fallback_caption is not None and payload.get("caption") != fallback_caption:
+                    self.custom_emoji_text_ok = False
+                    payload["caption"] = fallback_caption
+                    changed = True
+                if changed:
+                    log.warning("Custom emoji rejected on sendPhoto (%s); falling back to standard emoji.", res.get("description"))
+                    continue
+            return res
+        return {"ok": False, "error_code": 429, "description": "Rate limit exceeded"}
+
     def edit_html(
         self,
         chat_id: int,
@@ -359,6 +428,33 @@ class TelegramClient:
         if reply_markup:
             payload["reply_markup"] = reply_markup
         return self.call("editMessageText", payload, timeout=15)
+
+    def edit_caption(
+        self,
+        chat_id: int,
+        message_id: int,
+        caption: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "caption": caption,
+            "parse_mode": "HTML",
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return self.call("editMessageCaption", payload, timeout=15)
+
+    def answer_callback_query(
+        self, callback_query_id: str, text: Optional[str] = None, show_alert: bool = False
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:190]
+        if show_alert:
+            payload["show_alert"] = True
+        return self.call("answerCallbackQuery", payload, timeout=10)
 
     def delete_message(self, chat_id: int, message_id: int) -> Dict[str, Any]:
         return self.call("deleteMessage", {"chat_id": chat_id, "message_id": int(message_id)}, timeout=10)
@@ -405,12 +501,15 @@ class EventBroadcasterBot:
         self.state_store = EventStateStore(STATE_PATH)
         self.active_msgs = ActiveMessagesStore(ACTIVE_MSGS_PATH)
         self.members = ChatMembersStore(MEMBERS_PATH)
+        self.settings = BotSettingsStore(SETTINGS_PATH)
         self._last_ping_at: Dict[int, float] = {}
+        self._admin_pending_action: Dict[int, str] = {}
         self.ds_client = RobloxDataStoreClient(
             api_key=cfg["roblox_api_key"],
             universe_id=cfg["roblox_universe_id"],
             datastore_name=cfg["roblox_datastore_name"],
         )
+        self.game_stats = RobloxGameStatsClient(universe_id=cfg["roblox_universe_id"])
         self.tracker = GlobalEventTracker(
             state_store=self.state_store,
             ds_client=self.ds_client,
@@ -419,6 +518,7 @@ class EventBroadcasterBot:
         )
         self.admin_ids = set(cfg.get("admin_user_ids") or [])
         self.game_url = str(cfg.get("game_url") or "")
+        self.tz_offset_hours = int(cfg.get("tz_offset_hours") or 3)
         self.timer_min_interval = max(4, int(cfg.get("timer_min_interval_sec") or 5))
         self._stop = threading.Event()
         self._broadcast_lock = threading.Lock()
@@ -529,6 +629,101 @@ class EventBroadcasterBot:
             self.verify_and_register_chat(int(rec["chat_id"]))
             time.sleep(0.05)
 
+    def _get_effective_update_timer(self, force_roblox: bool = False) -> Optional[Dict[str, Any]]:
+        manual = self.settings.get_update_timer()
+        if manual:
+            return manual
+        return self.game_stats.get_next_roblox_event(force=force_roblox)
+
+    def _send_player_dashboard(self, chat_id: int, force_stats: bool = False) -> Dict[str, Any]:
+        now_ts = int(time.time())
+        stats = self.game_stats.get_online_stats(force=force_stats)
+        online = stats.get("playing") if stats.get("ok") else None
+        eff = self.tracker.get_effective_map(now_ts)
+        upd = self._get_effective_update_timer(force_roblox=force_stats)
+
+        text = format_player_dashboard(online, eff, now_ts, upd, use_custom_emoji=self.tg.custom_emoji_text_ok)
+        fb_text = format_player_dashboard(online, eff, now_ts, upd, use_custom_emoji=False)
+        kb = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok, include_refresh=True)
+        fb_kb = build_play_keyboard(self.game_url, use_custom_emoji=False, include_refresh=True)
+
+        photo_id = self.settings.get_event_photo()
+        if photo_id:
+            res = self.tg.send_photo(
+                chat_id,
+                photo_id,
+                caption=text,
+                reply_markup=kb,
+                fallback_caption=fb_text,
+                fallback_markup=fb_kb,
+            )
+            if res.get("ok"):
+                return res
+            log.warning("Player dashboard sendPhoto failed (%s), falling back to text", res.get("description"))
+
+        return self.tg.send_html(
+            chat_id,
+            text,
+            reply_markup=kb,
+            fallback_text=fb_text,
+            fallback_markup=fb_kb,
+        )
+
+    def _build_admin_panel(self, force_stats: bool = False) -> Tuple[str, Dict[str, Any]]:
+        now_ts = int(time.time())
+        stats = self.game_stats.get_online_stats(force=force_stats)
+        online = stats.get("playing") if stats.get("ok") else None
+        all_chats = self.targets.list_all()
+        active_cnt = len(self.targets.get_broadcast_targets())
+        live_cnt = len(self.active_msgs.list_all())
+        has_photo = bool(self.settings.get_event_photo())
+        manual_timer = self.settings.get_update_timer()
+        effective_timer = manual_timer or self.game_stats.get_next_roblox_event(force=force_stats)
+        eff = self.tracker.get_effective_map(now_ts)
+
+        txt = format_admin_panel_text(
+            online_playing=online,
+            active_targets_count=active_cnt,
+            total_targets_count=len(all_chats),
+            live_timers_count=live_cnt,
+            has_photo=has_photo,
+            active_map=eff,
+            update_timer=effective_timer,
+            now_ts=now_ts,
+        )
+        kb = build_admin_panel_keyboard(has_photo=has_photo, has_manual_timer=bool(manual_timer))
+        return txt, kb
+
+    def _send_admin_panel(self, chat_id: int, force_stats: bool = False) -> Dict[str, Any]:
+        txt, kb = self._build_admin_panel(force_stats=force_stats)
+        return self.tg.send_html(chat_id, txt, reply_markup=kb)
+
+    def _format_chats_list_html(self) -> str:
+        all_chats = self.targets.list_all()
+        if not all_chats:
+            return (
+                "<b>📭 Пока нет подключённых групп и ТГК.</b>\n"
+                "Добавьте бота в группу или админом в канал (с правом постить), "
+                "либо просто <b>перешлите сюда любой пост из ТГК</b>!"
+            )
+        lines = [f"<b>📋 Подключённые чаты и ТГК ({len(all_chats)}):</b>", ""]
+        active_cnt = 0
+        for rec in all_chats:
+            is_on = bool(rec.get("enabled") and rec.get("can_write") and not rec.get("muted"))
+            if is_on:
+                active_cnt += 1
+            badge = "🟢" if is_on else ("🔕" if rec.get("muted") else "🔴")
+            kind_lbl = "ТГК" if rec.get("type") == "channel" else "Группа"
+            title = html.escape(str(rec.get("title") or rec.get("chat_id")))
+            uname = f" (@{html.escape(str(rec['username']))})" if rec.get("username") else ""
+            lines.append(f"{badge} <b>[{kind_lbl}]</b> {title}{uname} — <code>{rec['chat_id']}</code>")
+        lines.extend([
+            "",
+            f"<b>Активных для рассылки: {active_cnt}</b>",
+            f"<b>Живых таймеров в работе: {len(self.active_msgs.list_all())}</b>",
+        ])
+        return "\n".join(lines)
+
     def _send_event_to_chat(
         self,
         chat_id: int,
@@ -543,13 +738,43 @@ class EventBroadcasterBot:
         markup = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok)
         fb_markup = build_play_keyboard(self.game_url, use_custom_emoji=False)
 
-        res = self.tg.send_html(
-            chat_id,
-            text,
-            reply_markup=markup,
-            fallback_text=fb_text,
-            fallback_markup=fb_markup,
-        )
+        photo_id = self.settings.get_event_photo()
+        used_photo = False
+        res: Dict[str, Any] = {"ok": False}
+
+        if photo_id:
+            res = self.tg.send_photo(
+                chat_id,
+                photo_id,
+                caption=text,
+                reply_markup=markup,
+                fallback_caption=fb_text,
+                fallback_markup=fb_markup,
+            )
+            if res.get("ok"):
+                used_photo = True
+            else:
+                code = int(res.get("error_code") or 0)
+                desc = str(res.get("description") or "").lower()
+                # Only fall back to text if the photo itself is rejected/invalid, not if chat is unreachable
+                if code == 400 and any(tok in desc for tok in ("photo", "file", "media", "wrong remote", "caption")):
+                    log.warning("Event sendPhoto failed on %s (%s); falling back to text post", chat_id, desc)
+                    res = self.tg.send_html(
+                        chat_id,
+                        text,
+                        reply_markup=markup,
+                        fallback_text=fb_text,
+                        fallback_markup=fb_markup,
+                    )
+        else:
+            res = self.tg.send_html(
+                chat_id,
+                text,
+                reply_markup=markup,
+                fallback_text=fb_text,
+                fallback_markup=fb_markup,
+            )
+
         if res.get("ok") and isinstance(res.get("result"), dict):
             msg_id = int(res["result"]["message_id"])
             actual_text = format_event_post(kind, mult, end_time, now_ts, use_custom_emoji=self.tg.custom_emoji_text_ok)
@@ -561,6 +786,7 @@ class EventBroadcasterBot:
                 end_time=end_time,
                 last_text=actual_text,
                 is_test=is_test,
+                has_photo=used_photo,
             )
         return res
 
@@ -813,7 +1039,7 @@ class EventBroadcasterBot:
             if isinstance(left_u, dict) and "id" in left_u and not left_u.get("is_bot"):
                 self.members.remove_member(cid, int(left_u["id"]))
 
-        # Private chat: forwarding ANY post from a channel or group instantly connects it + its linked group!
+        # Private chat: creator admin panel + pending input flows OR player live dashboard card!
         if ctype == "private":
             fwd_chat: Optional[Dict[str, Any]] = None
             fwd_origin = msg.get("forward_origin")
@@ -833,7 +1059,8 @@ class EventBroadcasterBot:
                             cid,
                             f"<b>✅ Подключено: {ftitle} (<code>{fcid}</code>)</b>\n"
                             f"<i>Привязанная группа/канал тоже проверена автоматически!</i>\n"
-                            f"<b>Всего активных чатов/ТГК: {total_on}</b> (проверить: /chats)",
+                            f"<b>Всего активных чатов/ТГК: {total_on}</b>",
+                            reply_markup={"inline_keyboard": [[{"text": "👑 Админ-панель", "callback_data": "admin:home"}]]},
                         )
                     else:
                         why = (rec or {}).get("reason", "бот не добавлен или нет права публиковать")
@@ -842,8 +1069,100 @@ class EventBroadcasterBot:
                             f"<b>⚠️ Не удалось подключить {ftitle} (<code>{fcid}</code>)</b>\n"
                             f"Причина: <code>{html.escape(str(why))}</code>\n"
                             f"Убедитесь, что бот добавлен <b>администратором</b> с правом публикации сообщений.",
+                            reply_markup={"inline_keyboard": [[{"text": "👑 Админ-панель", "callback_data": "admin:home"}]]},
                         )
                     return
+
+            raw_dm_text = (msg.get("text") or "").strip()
+
+            # Creator interactive input states (photo upload / update timer setup)
+            if self.is_admin_user(uid) and uid is not None:
+                pending = self._admin_pending_action.get(uid)
+                if pending:
+                    if raw_dm_text.lower() in ("/cancel", "отмена", "cancel"):
+                        self._admin_pending_action.pop(uid, None)
+                        self._send_admin_panel(cid)
+                        return
+
+                    if pending == "await_photo":
+                        photos = msg.get("photo")
+                        if isinstance(photos, list) and photos:
+                            best_file_id = str(photos[-1]["file_id"])
+                            self.settings.set_event_photo(best_file_id)
+                            self._admin_pending_action.pop(uid, None)
+                            self.tg.send_photo(
+                                cid,
+                                best_file_id,
+                                caption="<b>✅ Новое фото уведомления сохранено!</b>\n<i>Оно будет прикрепляться к постам об эвентах и карточке игрока в личке.</i>",
+                                reply_markup={"inline_keyboard": [[{"text": "👑 Открыть админ-панель", "callback_data": "admin:home"}]]},
+                            )
+                            return
+                        if isinstance(msg.get("document"), dict) and str(msg["document"].get("mime_type") or "").startswith("image/"):
+                            self.tg.send_html(
+                                cid,
+                                "<b>⚠️ Отправьте картинку именно как фото (сжатое изображение), а не как файл.</b>",
+                                reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "admin:cancel"}]]},
+                            )
+                            return
+                        self.tg.send_html(
+                            cid,
+                            "<b>🖼 Пришлите фото для уведомлений об эвентах</b> (или нажмите «Отмена»).",
+                            reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "admin:cancel"}]]},
+                        )
+                        return
+
+                    if pending == "await_update_timer":
+                        if not raw_dm_text:
+                            self.tg.send_html(
+                                cid,
+                                "<b>⏰ Пришлите текстом дату/время до обновы</b> (например: <code>31.12 18:00 - Новогодний Рейд</code> или <code>2д 5ч</code>).",
+                                reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "admin:cancel"}]]},
+                            )
+                            return
+                        now_ts = int(time.time())
+                        target_ts, upd_title, err = parse_update_timer_input(
+                            raw_dm_text, now_ts, default_tz_offset_hours=self.tz_offset_hours
+                        )
+                        if err is not None or target_ts is None:
+                            self.tg.send_html(
+                                cid,
+                                f"<b>⚠️ {err}</b>",
+                                reply_markup={"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "admin:cancel"}]]},
+                            )
+                            return
+                        self._admin_pending_action.pop(uid, None)
+                        if target_ts == 0:
+                            self.settings.clear_update_timer()
+                            self.tg.send_html(
+                                cid,
+                                "<b>✅ Таймер до обновы сброшен.</b>",
+                                reply_markup={"inline_keyboard": [[{"text": "👑 Админ-панель", "callback_data": "admin:home"}]]},
+                            )
+                        else:
+                            self.settings.set_update_timer(target_ts, upd_title)
+                            title_note = f" ({html.escape(upd_title)})" if upd_title else ""
+                            rem_str = fmt_countdown_ru(target_ts - now_ts)
+                            self.tg.send_html(
+                                cid,
+                                f"<b>✅ Таймер до обновы{title_note} установлен!</b>\n"
+                                f"<b>⏳ Осталось: {rem_str}</b>",
+                                reply_markup={"inline_keyboard": [[{"text": "👑 Админ-панель", "callback_data": "admin:home"}]]},
+                            )
+                        return
+
+            # Regular player in DM: ANY message -> live online + active events + update timer + photo + play link!
+            if not self.is_admin_user(uid):
+                low_cmd = raw_dm_text.split()[0].split("@")[0].lower() if raw_dm_text.startswith("/") else ""
+                if low_cmd in ("/myid", "/id"):
+                    self.tg.send_html(cid, f"<b>Ваш Telegram ID:</b> <code>{uid}</code>")
+                    return
+                self._send_player_dashboard(cid)
+                return
+
+            # Creator in DM: any non-command message opens the Admin Panel right away
+            if not raw_dm_text.startswith("/"):
+                self._send_admin_panel(cid)
+                return
 
         text = (msg.get("text") or "").strip()
         if not text.startswith("/"):
@@ -857,24 +1176,18 @@ class EventBroadcasterBot:
                 return
         args = parts[1:]
 
-        if raw_cmd in ("/start", "/help"):
+        if raw_cmd in ("/myid", "/id") and ctype == "private":
+            self.tg.send_html(cid, f"<b>Ваш Telegram ID:</b> <code>{uid}</code>")
+            return
+
+        if raw_cmd in ("/start", "/help", "/admin", "/panel"):
             if ctype == "private":
-                reply = (
-                    "<b>⚔️ Issekai Tower Defense — Бот Глобальных Эвентов</b>\n\n"
-                    "Добавь меня в любую <b>группу</b> или админом в <b>ТГК (канал)</b> "
-                    "с правом публиковать сообщения — я сам подключусь и буду постить глобальные эвенты "
-                    "с живым обновляемым таймером:\n"
-                    "• Удача • Монеты • Опыт\n\n"
-                    "<b>Команды:</b>\n"
-                    "/status — текущие активные эвенты\n"
-                    "/chats — список подключённых групп и ТГК (админ)\n"
-                    "/addchat @channel — подключить ТГК/группу вручную (или просто перешли сюда пост из ТГК!)\n"
-                    "/check — перепроверить права и опросить Roblox (админ)\n"
-                    "/test_event [luck|coins|xp] [секунды] — живой тест в этом чате (админ)\n"
-                    "/broadcast_test [luck|coins|xp] [секунды] — живой тест во все чаты (админ)"
-                )
-            else:
-                reply = "<b>⚔️ Бот глобальных эвентов активен! /status — текущие эвенты, /all [текст] — тихий пинг всех (админ), /mute — пауза.</b>"
+                if self.is_admin_user(uid):
+                    self._send_admin_panel(cid)
+                else:
+                    self._send_player_dashboard(cid)
+                return
+            reply = "<b>⚔️ Бот глобальных эвентов активен! /status — текущие эвенты, /all [текст] — тихий пинг всех (админ), /mute — пауза.</b>"
             self.tg.send_html(
                 cid,
                 reply,
@@ -931,31 +1244,7 @@ class EventBroadcasterBot:
                         f"Укажите его в <code>ADMIN_USER_IDS</code>.",
                     )
                 return
-            all_chats = self.targets.list_all()
-            if not all_chats:
-                self.tg.send_html(
-                    cid,
-                    "<b>📭 Пока нет подключённых групп и ТГК.</b>\n"
-                    "Добавьте бота в группу или админом в канал (с правом постить) — он появится здесь сам.",
-                )
-                return
-            lines = [f"<b>📋 Подключённые чаты и ТГК ({len(all_chats)}):</b>", ""]
-            active_cnt = 0
-            for rec in all_chats:
-                is_on = bool(rec.get("enabled") and rec.get("can_write") and not rec.get("muted"))
-                if is_on:
-                    active_cnt += 1
-                badge = "🟢" if is_on else ("🔕" if rec.get("muted") else "🔴")
-                kind_lbl = "ТГК" if rec.get("type") == "channel" else "Группа"
-                title = html.escape(str(rec.get("title") or rec.get("chat_id")))
-                uname = f" (@{html.escape(str(rec['username']))})" if rec.get("username") else ""
-                lines.append(f"{badge} <b>[{kind_lbl}]</b> {title}{uname} — <code>{rec['chat_id']}</code>")
-            lines.extend([
-                "",
-                f"<b>Активных для рассылки: {active_cnt}</b>",
-                f"<b>Живых таймеров в работе: {len(self.active_msgs.list_all())}</b>",
-            ])
-            self.tg.send_html(cid, "\n".join(lines))
+            self.tg.send_html(cid, self._format_chats_list_html())
             return
 
         if raw_cmd == "/addchat":
@@ -1025,6 +1314,216 @@ class EventBroadcasterBot:
                 ok_c, fail_c = self.broadcast_event(kind_arg, 2.0, end_ts, now_ts, is_test=True)
                 self.tg.send_html(cid, f"<b>📣 Тест отправлен: доставлено {ok_c}, ошибок {fail_c}.</b>")
 
+    def _edit_or_send_panel(
+        self,
+        chat_id: int,
+        message_id: Optional[int],
+        text: str,
+        reply_markup: Dict[str, Any],
+        is_photo_msg: bool = False,
+    ) -> None:
+        if message_id and not is_photo_msg:
+            res = self.tg.edit_html(chat_id, message_id, text, reply_markup=reply_markup)
+            if res.get("ok") or "message is not modified" in str(res.get("description") or "").lower():
+                return
+        self.tg.send_html(chat_id, text, reply_markup=reply_markup)
+
+    def handle_callback_query(self, cb: Dict[str, Any]) -> None:
+        cb_id = str(cb.get("id") or "")
+        data = str(cb.get("data") or "")
+        user = cb.get("from") or {}
+        uid = int(user["id"]) if "id" in user else None
+        msg = cb.get("message") or {}
+        chat = msg.get("chat") or {}
+        cid = int(chat.get("id", 0))
+        mid = int(msg["message_id"]) if "message_id" in msg else None
+        is_photo_msg = bool(msg.get("photo"))
+
+        if not cid:
+            if cb_id:
+                self.tg.answer_callback_query(cb_id)
+            return
+
+        if data == "player:refresh":
+            now_ts = int(time.time())
+            stats = self.game_stats.get_online_stats(force=True)
+            online = stats.get("playing") if stats.get("ok") else None
+            eff = self.tracker.get_effective_map(now_ts)
+            upd = self._get_effective_update_timer()
+            text = format_player_dashboard(online, eff, now_ts, upd, use_custom_emoji=self.tg.custom_emoji_text_ok)
+            kb = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok, include_refresh=True)
+            if mid:
+                if is_photo_msg:
+                    res = self.tg.edit_caption(cid, mid, text, reply_markup=kb)
+                else:
+                    res = self.tg.edit_html(cid, mid, text, reply_markup=kb)
+                if not res.get("ok") and "message is not modified" not in str(res.get("description") or "").lower():
+                    self._send_player_dashboard(cid)
+            else:
+                self._send_player_dashboard(cid)
+            if cb_id:
+                self.tg.answer_callback_query(cb_id, "🔄 Статус обновлён!")
+            return
+
+        if data.startswith("admin:"):
+            if not self.is_admin_user(uid) or uid is None:
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id, "⛔ Доступ только для создателя.", show_alert=True)
+                return
+
+            if data in ("admin:home", "admin:cancel"):
+                self._admin_pending_action.pop(uid, None)
+                txt, kb = self._build_admin_panel(force_stats=(data == "admin:home"))
+                self._edit_or_send_panel(cid, mid, txt, kb, is_photo_msg=is_photo_msg)
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id, "Отменено" if data == "admin:cancel" else "Обновлено")
+                return
+
+            if data == "admin:set_photo":
+                self._admin_pending_action[uid] = "await_photo"
+                prompt = (
+                    "<b>🖼 Загрузка фото для уведомлений</b>\n\n"
+                    "Просто <b>отправь сюда картинку</b> (как обычное фото в Telegram).\n"
+                    "Оно сразу станет фото для всех постов об эвентах и для карточки игрока в личке!"
+                )
+                kb = {"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "admin:cancel"}]]}
+                self._edit_or_send_panel(cid, mid, prompt, kb, is_photo_msg=is_photo_msg)
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id)
+                return
+
+            if data == "admin:clear_photo":
+                self._admin_pending_action.pop(uid, None)
+                self.settings.set_event_photo(None)
+                txt, kb = self._build_admin_panel()
+                self._edit_or_send_panel(cid, mid, txt, kb, is_photo_msg=is_photo_msg)
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id, "🗑 Фото удалено")
+                return
+
+            if data == "admin:set_timer":
+                self._admin_pending_action[uid] = "await_update_timer"
+                tz_sign = f"+{self.tz_offset_hours}" if self.tz_offset_hours >= 0 else str(self.tz_offset_hours)
+                prompt = (
+                    "<b>⏰ Установка таймера до обновы</b>\n\n"
+                    "Отправь дату и время (по умолчанию <b>UTC" + tz_sign + "</b>) или длительность:\n"
+                    "• <code>31.12.2026 18:00</code>\n"
+                    "• <code>31.12 18:00 - Новогодний Рейд</code>\n"
+                    "• <code>31.12 20:00 UTC+5 - Обнова</code>\n"
+                    "• <code>2д 5ч - Новогодний Рейд</code>\n"
+                    "• <code>сброс</code> — убрать таймер"
+                )
+                kb = {"inline_keyboard": [[{"text": "❌ Отмена", "callback_data": "admin:cancel"}]]}
+                self._edit_or_send_panel(cid, mid, prompt, kb, is_photo_msg=is_photo_msg)
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id)
+                return
+
+            if data == "admin:clear_timer":
+                self._admin_pending_action.pop(uid, None)
+                self.settings.clear_update_timer()
+                txt, kb = self._build_admin_panel()
+                self._edit_or_send_panel(cid, mid, txt, kb, is_photo_msg=is_photo_msg)
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id, "✅ Таймер сброшен")
+                return
+
+            if data == "admin:chats":
+                kb = {
+                    "inline_keyboard": [
+                        [{"text": "🔄 Перепроверить права", "callback_data": "admin:check"}],
+                        [{"text": "⬅️ Назад в панель", "callback_data": "admin:home"}],
+                    ]
+                }
+                self._edit_or_send_panel(cid, mid, self._format_chats_list_html(), kb, is_photo_msg=is_photo_msg)
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id)
+                return
+
+            if data == "admin:check":
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id, "🔄 Проверяю Roblox и чаты...")
+                self.sync_all_known_chats()
+                self.process_poll_cycle()
+                txt, kb = self._build_admin_panel(force_stats=True)
+                self._edit_or_send_panel(cid, mid, txt, kb, is_photo_msg=is_photo_msg)
+                return
+
+            if data == "admin:test_menu":
+                kb = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🍀 Удача х2", "callback_data": "admin:test_one:luck"},
+                            {"text": "🪙 Монеты х2", "callback_data": "admin:test_one:coins"},
+                            {"text": "⚡ Опыт х2", "callback_data": "admin:test_one:xp"},
+                        ],
+                        [{"text": "⬅️ Назад", "callback_data": "admin:home"}],
+                    ]
+                }
+                self._edit_or_send_panel(
+                    cid,
+                    mid,
+                    "<b>🧪 Тест уведомления (только в этот чат)</b>\nВыберите эвент для отправки тестового поста с живым таймером:",
+                    kb,
+                    is_photo_msg=is_photo_msg,
+                )
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id)
+                return
+
+            if data.startswith("admin:test_one:"):
+                kind = data.split(":", 2)[2]
+                if kind in EVENT_META:
+                    now_ts = int(time.time())
+                    self._send_event_to_chat(cid, kind, 2.0, now_ts + 7830, now_ts, is_test=True)
+                    if cb_id:
+                        self.tg.answer_callback_query(cb_id, f"🧪 Тест {EVENT_META[kind]['short_ru']} отправлен!")
+                return
+
+            if data == "admin:broadcast_menu":
+                active_cnt = len(self.targets.get_broadcast_targets())
+                kb = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🍀 Удача х2", "callback_data": "admin:broadcast_one:luck"},
+                            {"text": "🪙 Монеты х2", "callback_data": "admin:broadcast_one:coins"},
+                            {"text": "⚡ Опыт х2", "callback_data": "admin:broadcast_one:xp"},
+                        ],
+                        [{"text": "⬅️ Назад", "callback_data": "admin:home"}],
+                    ]
+                }
+                self._edit_or_send_panel(
+                    cid,
+                    mid,
+                    f"<b>📣 Тестовая рассылка во все чаты ({active_cnt} актив.)</b>\n"
+                    f"Выберите эвент — пост уйдёт во все подключённые группы и ТГК:",
+                    kb,
+                    is_photo_msg=is_photo_msg,
+                )
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id)
+                return
+
+            if data.startswith("admin:broadcast_one:"):
+                kind = data.split(":", 2)[2]
+                if kind in EVENT_META:
+                    now_ts = int(time.time())
+                    ok_c, fail_c = self.broadcast_event(kind, 2.0, now_ts + 7830, now_ts, is_test=True)
+                    if cb_id:
+                        self.tg.answer_callback_query(cb_id, f"📣 Отправлено: {ok_c}, ошибок: {fail_c}", show_alert=True)
+                    txt, kb = self._build_admin_panel()
+                    self._edit_or_send_panel(cid, mid, txt, kb, is_photo_msg=is_photo_msg)
+                return
+
+            if data == "admin:preview_player":
+                self._send_player_dashboard(cid, force_stats=True)
+                if cb_id:
+                    self.tg.answer_callback_query(cb_id, "👁 Отправлено превью карточки игрока!")
+                return
+
+        if cb_id:
+            self.tg.answer_callback_query(cb_id)
+
     def process_poll_cycle(self) -> None:
         self.tracker.poll_datastore()
         now_ts = int(time.time())
@@ -1082,7 +1581,10 @@ class EventBroadcasterBot:
                     self.active_msgs.defer_edit(cid, mid, now_f + interval)
                 continue
 
-            res = self.tg.edit_html(cid, mid, new_text, reply_markup=markup)
+            if rec.get("has_photo"):
+                res = self.tg.edit_caption(cid, mid, new_text, reply_markup=markup)
+            else:
+                res = self.tg.edit_html(cid, mid, new_text, reply_markup=markup)
             if res.get("ok"):
                 if rem <= 0:
                     self.active_msgs.remove(cid, mid)
@@ -1166,6 +1668,8 @@ class EventBroadcasterBot:
                         post = upd["channel_post"]
                         if isinstance(post, dict) and isinstance(post.get("chat"), dict):
                             self.handle_passive_discovery(post["chat"])
+                    elif "callback_query" in upd:
+                        self.handle_callback_query(upd["callback_query"])
                     elif "message" in upd:
                         self.handle_message(upd["message"])
                 except Exception as e:

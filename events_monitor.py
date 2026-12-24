@@ -291,3 +291,95 @@ class GlobalEventTracker:
 
         self._first_poll_done = True
         return started_or_updated, ended_kinds, current
+
+
+class RobloxGameStatsClient:
+    """Fetches public live player count and optional scheduled Roblox experience events with caching."""
+
+    def __init__(
+        self,
+        universe_id: str,
+        online_cache_ttl: int = 30,
+        events_cache_ttl: int = 180,
+    ) -> None:
+        self.universe_id = str(universe_id).strip()
+        self.online_cache_ttl = max(10, int(online_cache_ttl))
+        self.events_cache_ttl = max(30, int(events_cache_ttl))
+        self._session = requests.Session()
+        self._online_cache: Dict[str, Any] = {"ok": False, "playing": None, "visits": None, "fetched_at": 0.0}
+        self._event_cache: Dict[str, Any] = {"event": None, "fetched_at": 0.0}
+
+    def get_online_stats(self, force: bool = False) -> Dict[str, Any]:
+        now = time.time()
+        if not force and (now - float(self._online_cache.get("fetched_at", 0.0))) < self.online_cache_ttl:
+            return dict(self._online_cache)
+        try:
+            r = self._session.get(
+                "https://games.roblox.com/v1/games",
+                params={"universeIds": self.universe_id},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                payload = r.json()
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(data, list) and data:
+                    item = data[0]
+                    self._online_cache = {
+                        "ok": True,
+                        "playing": int(item.get("playing", 0) or 0),
+                        "visits": int(item.get("visits", 0) or 0),
+                        "favorites": int(item.get("favoritedCount", 0) or 0),
+                        "name": str(item.get("name") or "Issekai Tower Defense"),
+                        "fetched_at": now,
+                    }
+                    return dict(self._online_cache)
+        except Exception as e:
+            log.debug("Failed fetching Roblox online count: %s", e)
+        # Keep last known value if we had one, just bump fetched_at slightly to avoid hammering on outage
+        self._online_cache["fetched_at"] = now - (self.online_cache_ttl - 10)
+        return dict(self._online_cache)
+
+    def get_next_roblox_event(self, force: bool = False) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        if not force and (now - float(self._event_cache.get("fetched_at", 0.0))) < self.events_cache_ttl:
+            ev = self._event_cache.get("event")
+            return dict(ev) if isinstance(ev, dict) else None
+        found: Optional[Dict[str, Any]] = None
+        try:
+            r = self._session.get(
+                f"https://apis.roblox.com/virtual-events/v1/universes/{self.universe_id}/virtual-events",
+                params={"limit": 10},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                payload = r.json()
+                items = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(items, list):
+                    now_ts = int(now)
+                    best_ts: Optional[int] = None
+                    best_title = ""
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        status = str(item.get("eventStatus") or "").lower()
+                        if status in ("cancelled", "deleted"):
+                            continue
+                        ev_time = item.get("eventTime") or {}
+                        start_iso = ev_time.get("startUtc")
+                        if not isinstance(start_iso, str) or not start_iso:
+                            continue
+                        try:
+                            parsed = dt.datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
+                            ts = int(parsed.timestamp())
+                        except Exception:
+                            continue
+                        if ts > now_ts and (best_ts is None or ts < best_ts):
+                            best_ts = ts
+                            best_title = str(item.get("title") or "").strip()
+                    if best_ts is not None:
+                        found = {"end_time": best_ts, "title": best_title, "source": "roblox"}
+        except Exception as e:
+            log.debug("Optional Roblox virtual-events fetch skipped: %s", e)
+        self._event_cache = {"event": found, "fetched_at": now}
+        return dict(found) if found else None
+

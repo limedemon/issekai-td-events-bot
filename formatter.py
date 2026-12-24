@@ -1,7 +1,10 @@
 """Compact bold HTML formatters with custom Telegram emojis & live H:MM:SS countdown."""
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import datetime as dt
+import html
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 # Custom Telegram Emoji IDs provided by creator
 EMOJI_LUCK_ID = "5330032540067573338"
@@ -55,13 +58,168 @@ def fmt_hms(seconds: int) -> str:
     return f"{hours}:{mins:02d}:{secs:02d}"
 
 
-def build_play_keyboard(game_url: str, use_custom_emoji: bool = True) -> Optional[Dict[str, Any]]:
-    if not game_url:
-        return None
-    if use_custom_emoji:
-        # Telegram Bot API 9.4+ supports icon_custom_emoji_id on InlineKeyboardButton
-        return {
-            "inline_keyboard": [
+def fmt_countdown_ru(seconds: int) -> str:
+    """Formats long countdowns cleanly: `3 дн. 14 ч. 25 мин.` for >=24h, or `H:MM:SS` for <24h."""
+    sec = max(0, int(seconds))
+    if sec >= 86400:
+        days, rem = divmod(sec, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins = rem // 60
+        return f"{days} дн. {hours} ч. {mins} мин."
+    return fmt_hms(sec)
+
+
+def parse_update_timer_input(
+    raw_text: str,
+    now_ts: int,
+    default_tz_offset_hours: int = 3,
+) -> Tuple[Optional[int], str, Optional[str]]:
+    """Parses creator input for the update countdown timer.
+
+    Supported formats:
+      - `off` / `сброс` / `удалить` / `0` -> clears timer `(0, "", None)`
+      - `31.12.2026 18:00` or `31.12 18:00` or `2026-12-31 18:00`
+      - Optional timezone suffix: `UTC+5`, `UTC+0`, `+5`, `МСК` (defaults to UTC+3 МСК)
+      - Relative duration: `2д 5ч 30м`, `48ч`, `2d 12h`, `90m`
+      - Optional update title separated by ` - ` or ` | ` or newline:
+        e.g. `31.12 18:00 - Новогодний Рейд`
+    Returns `(target_unix_ts, title, error_msg)`.
+    """
+    text = (raw_text or "").strip()
+    if not text:
+        return None, "", "Пустое сообщение."
+
+    if text.lower() in ("off", "clear", "none", "0", "сброс", "удалить", "убрать", "нет"):
+        return 0, "", None
+
+    # Split optional update title (` - `, ` — `, ` | `, or second line)
+    time_part = text
+    title = ""
+    if "\n" in text:
+        first_line, rest = text.split("\n", 1)
+        time_part = first_line.strip()
+        title = rest.strip()
+    else:
+        for sep in (" - ", " — ", " | "):
+            if sep in text:
+                left, right = text.split(sep, 1)
+                time_part = left.strip()
+                title = right.strip()
+                break
+
+    # 1) Relative duration: e.g. "2д 5ч 30м", "48h", "3d 12h"
+    rel_matches = list(
+        re.finditer(
+            r"(\d+)\s*(дн\.?|д|d|days?|ч\.?|h|hours?|мин\.?|м|m|mins?|сек\.?|с|s)",
+            time_part.lower(),
+        )
+    )
+    if rel_matches:
+        consumed = re.sub(
+            r"(\d+)\s*(дн\.?|д|d|days?|ч\.?|h|hours?|мин\.?|м|m|mins?|сек\.?|с|s)",
+            "",
+            time_part.lower(),
+        ).strip(" ,.;:")
+        if not consumed:
+            total_sec = 0
+            for m in rel_matches:
+                val = int(m.group(1))
+                unit = m.group(2)
+                if unit.startswith(("д", "d")):
+                    total_sec += val * 86400
+                elif unit.startswith(("ч", "h")):
+                    total_sec += val * 3600
+                elif unit.startswith(("м", "m")):
+                    total_sec += val * 60
+                else:
+                    total_sec += val
+            if total_sec <= 0:
+                return None, "", "Длительность должна быть больше 0."
+            return int(now_ts) + total_sec, title, None
+
+    # 2) Absolute date/time with optional timezone offset
+    tz_offset = int(default_tz_offset_hours)
+    tz_match = re.search(r"(?:utc|gmt)?\s*([+-]\d{1,2})\s*$", time_part, flags=re.IGNORECASE)
+    if tz_match:
+        tz_offset = max(-12, min(14, int(tz_match.group(1))))
+        time_part = time_part[: tz_match.start()].strip()
+    elif re.search(r"\b(utc|gmt)\s*$", time_part, flags=re.IGNORECASE):
+        tz_offset = 0
+        time_part = re.sub(r"\b(utc|gmt)\s*$", "", time_part, flags=re.IGNORECASE).strip()
+    elif re.search(r"\b(мск|msk)\s*$", time_part, flags=re.IGNORECASE):
+        tz_offset = 3
+        time_part = re.sub(r"\b(мск|msk)\s*$", "", time_part, flags=re.IGNORECASE).strip()
+
+    tz = dt.timezone(dt.timedelta(hours=tz_offset))
+    now_local = dt.datetime.fromtimestamp(now_ts, tz=tz)
+
+    parsed_dt: Optional[dt.datetime] = None
+    # DD.MM.YYYY HH:MM[:SS] or DD.MM HH:MM
+    m_ru = re.fullmatch(
+        r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?",
+        time_part,
+    )
+    if m_ru:
+        day = int(m_ru.group(1))
+        month = int(m_ru.group(2))
+        yr_raw = m_ru.group(3)
+        hour = int(m_ru.group(4))
+        minute = int(m_ru.group(5))
+        second = int(m_ru.group(6) or 0)
+        year = now_local.year
+        if yr_raw:
+            year = int(yr_raw)
+            if year < 100:
+                year += 2000
+        try:
+            parsed_dt = dt.datetime(year, month, day, hour, minute, second, tzinfo=tz)
+            if not yr_raw and int(parsed_dt.timestamp()) <= now_ts:
+                parsed_dt = dt.datetime(year + 1, month, day, hour, minute, second, tzinfo=tz)
+        except ValueError:
+            return None, "", "Некорректная дата или время."
+
+    if parsed_dt is None:
+        m_iso = re.fullmatch(
+            r"(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?",
+            time_part,
+        )
+        if m_iso:
+            try:
+                parsed_dt = dt.datetime(
+                    int(m_iso.group(1)),
+                    int(m_iso.group(2)),
+                    int(m_iso.group(3)),
+                    int(m_iso.group(4)),
+                    int(m_iso.group(5)),
+                    int(m_iso.group(6) or 0),
+                    tzinfo=tz,
+                )
+            except ValueError:
+                return None, "", "Некорректная дата или время."
+
+    if parsed_dt is None:
+        return (
+            None,
+            "",
+            "Не удалось распознать дату.\nПримеры: <code>31.12.2026 18:00</code>, <code>31.12 18:00 - Обнова</code>, <code>2д 5ч</code> или <code>сброс</code>.",
+        )
+
+    target_ts = int(parsed_dt.timestamp())
+    if target_ts <= now_ts:
+        return None, "", "Указанная дата уже в прошлом. Укажите будущее время."
+    return target_ts, title, None
+
+
+def build_play_keyboard(
+    game_url: str,
+    use_custom_emoji: bool = True,
+    include_refresh: bool = False,
+) -> Optional[Dict[str, Any]]:
+    rows: List[List[Dict[str, Any]]] = []
+    if game_url:
+        if use_custom_emoji:
+            # Telegram Bot API 9.4+ supports icon_custom_emoji_id on InlineKeyboardButton
+            rows.append(
                 [
                     {
                         "text": "Зайти в игру",
@@ -69,13 +227,14 @@ def build_play_keyboard(game_url: str, use_custom_emoji: bool = True) -> Optiona
                         "icon_custom_emoji_id": EMOJI_GAME_ID,
                     }
                 ]
-            ]
-        }
-    return {
-        "inline_keyboard": [
-            [{"text": "🎮 Зайти в игру 🎮", "url": game_url}]
-        ]
-    }
+            )
+        else:
+            rows.append([{"text": "🎮 Зайти в игру 🎮", "url": game_url}])
+    if include_refresh:
+        rows.append([{"text": "🔄 Обновить", "callback_data": "player:refresh"}])
+    if not rows:
+        return None
+    return {"inline_keyboard": rows}
 
 
 def format_event_post(
@@ -139,3 +298,135 @@ def format_status_message(
             f"<b>• Воскресенье: {em_l} Х2 УДАЧИ</b>",
         ])
     return "\n".join(lines)
+
+
+def format_player_dashboard(
+    online_playing: Optional[int],
+    active_map: Dict[str, Dict[str, Any]],
+    now_ts: int,
+    update_timer: Optional[Dict[str, Any]] = None,
+    use_custom_emoji: bool = True,
+) -> str:
+    """Rich compact player card shown in private chat (with attached notification photo + play link)."""
+    tm = tg_emoji(EMOJI_TIME_ID, "⏳", use_custom_emoji)
+    gm = tg_emoji(EMOJI_GAME_ID, "⚔️", use_custom_emoji)
+    online_str = f"{online_playing:,}".replace(",", " ") if online_playing is not None else "—"
+
+    lines: List[str] = [
+        f"<b>{gm} ISSEKAI TOWER DEFENSE</b>",
+        "",
+        f"<b>👥 Онлайн в игре: {online_str}</b>",
+        "",
+        "<b>🔥 Текущие эвенты:</b>",
+    ]
+
+    any_active = False
+    for kind in ("luck", "coins", "xp"):
+        meta = EVENT_META[kind]
+        em = tg_emoji(meta["emoji_id"], meta["fallback"], use_custom_emoji)
+        ev = active_map.get(kind, {})
+        mult = float(ev.get("mult", 1.0))
+        end_ts = int(ev.get("end_time", 0))
+        if mult > 1.0 and end_ts > now_ts:
+            any_active = True
+            rem = end_ts - now_ts
+            lines.append(f"<b>{em} {fmt_mult_ru(mult)} {meta['genitive']} — {tm} {fmt_hms(rem)}</b>")
+
+    if not any_active:
+        lines.append("<b>• Сейчас активных эвентов нет</b>")
+
+    if update_timer and int(update_timer.get("end_time") or 0) > 0:
+        upd_end = int(update_timer["end_time"])
+        upd_title = html.escape(str(update_timer.get("title") or "").strip())
+        title_part = f" ({upd_title})" if upd_title else ""
+        rem_upd = upd_end - now_ts
+        lines.append("")
+        if rem_upd > 0:
+            lines.append(f"<b>🚀 До обновы{title_part}: {tm} {fmt_countdown_ru(rem_upd)}</b>")
+        else:
+            lines.append(f"<b>🎉 Обновление{title_part} уже вышло!</b>")
+
+    return "\n".join(lines)
+
+
+def format_admin_panel_text(
+    online_playing: Optional[int],
+    active_targets_count: int,
+    total_targets_count: int,
+    live_timers_count: int,
+    has_photo: bool,
+    active_map: Dict[str, Dict[str, Any]],
+    update_timer: Optional[Dict[str, Any]],
+    now_ts: int,
+) -> str:
+    online_str = f"{online_playing:,}".replace(",", " ") if online_playing is not None else "—"
+    photo_str = "✅ Установлено" if has_photo else "❌ Не задано"
+
+    if update_timer and int(update_timer.get("end_time") or 0) > 0:
+        rem = int(update_timer["end_time"]) - now_ts
+        title = html.escape(str(update_timer.get("title") or "").strip())
+        t_suffix = f" ({title})" if title else ""
+        src_lbl = " [Roblox]" if update_timer.get("source") == "roblox" else ""
+        if rem > 0:
+            upd_str = f"через {fmt_countdown_ru(rem)}{t_suffix}{src_lbl}"
+        else:
+            upd_str = f"уже наступило{t_suffix}"
+    else:
+        upd_str = "❌ Не задан"
+
+    active_evs: List[str] = []
+    for kind in ("luck", "coins", "xp"):
+        ev = active_map.get(kind, {})
+        mult = float(ev.get("mult", 1.0))
+        end_ts = int(ev.get("end_time", 0))
+        if mult > 1.0 and end_ts > now_ts:
+            meta = EVENT_META[kind]
+            active_evs.append(f"{meta['fallback']} {fmt_mult_ru(mult)} {meta['short_ru']} ({fmt_hms(end_ts - now_ts)})")
+    ev_str = ", ".join(active_evs) if active_evs else "нет"
+
+    return "\n".join([
+        "<b>👑 Админ-панель Issekai Tower Defense</b>",
+        "",
+        f"• <b>Онлайн игры:</b> {online_str}",
+        f"• <b>Эвенты сейчас:</b> {ev_str}",
+        f"• <b>Таймер до обновы:</b> {upd_str}",
+        f"• <b>Фото уведомления:</b> {photo_str}",
+        f"• <b>Чаты/ТГК для рассылки:</b> {active_targets_count} актив. / {total_targets_count} всего",
+        f"• <b>Живых таймеров:</b> {live_timers_count}",
+        "",
+        "<i>Совет: чтобы подключить ТГК и его группу — просто перешли сюда любой пост из канала.</i>",
+    ])
+
+
+def build_admin_panel_keyboard(has_photo: bool, has_manual_timer: bool) -> Dict[str, Any]:
+    photo_row: List[Dict[str, Any]] = [
+        {"text": "🖼 Изменить фото" if has_photo else "🖼 Добавить фото", "callback_data": "admin:set_photo"}
+    ]
+    if has_photo:
+        photo_row.append({"text": "🗑 Убрать фото", "callback_data": "admin:clear_photo"})
+
+    timer_row: List[Dict[str, Any]] = [
+        {"text": "⏰ Таймер до обновы", "callback_data": "admin:set_timer"}
+    ]
+    if has_manual_timer:
+        timer_row.append({"text": "❌ Сбросить таймер", "callback_data": "admin:clear_timer"})
+
+    return {
+        "inline_keyboard": [
+            photo_row,
+            timer_row,
+            [
+                {"text": "📋 Чаты и ТГК", "callback_data": "admin:chats"},
+                {"text": "🔄 Проверить всё", "callback_data": "admin:check"},
+            ],
+            [
+                {"text": "🧪 Тест сюда", "callback_data": "admin:test_menu"},
+                {"text": "📣 Тест во все чаты", "callback_data": "admin:broadcast_menu"},
+            ],
+            [
+                {"text": "👁 Вид игрока", "callback_data": "admin:preview_player"},
+                {"text": "🔄 Обновить", "callback_data": "admin:home"},
+            ],
+        ]
+    }
+

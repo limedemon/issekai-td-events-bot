@@ -197,6 +197,7 @@ class ActiveMessagesStore:
         end_time: int,
         last_text: str,
         is_test: bool = False,
+        has_photo: bool = False,
     ) -> None:
         k = self._key(chat_id, message_id)
         now = time.time()
@@ -211,6 +212,7 @@ class ActiveMessagesStore:
                 "last_edit_at": now,
                 "next_edit_at": now + 5.0,
                 "is_test": bool(is_test),
+                "has_photo": bool(has_photo),
             }
             self._save_unlocked()
 
@@ -346,4 +348,61 @@ class ChatMembersStore:
             ]
         out.sort(key=lambda r: int(r.get("user_id", 0)))
         return out
+
+
+class BotSettingsStore:
+    """Stores mutable creator settings (event notification photo file_id, update countdown timer)."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        raw = read_json_safe(path, {})
+        self._data: Dict[str, Any] = raw if isinstance(raw, dict) else {}
+
+    def _save_unlocked(self) -> None:
+        write_atomic_json(self.path, self._data)
+
+    def get_event_photo(self) -> Optional[str]:
+        with self._lock:
+            val = self._data.get("event_photo_file_id")
+            return str(val).strip() if val else None
+
+    def set_event_photo(self, file_id: Optional[str]) -> None:
+        with self._lock:
+            if file_id and str(file_id).strip():
+                self._data["event_photo_file_id"] = str(file_id).strip()
+            else:
+                self._data.pop("event_photo_file_id", None)
+            self._data["updated_at"] = int(time.time())
+            self._save_unlocked()
+
+    def get_update_timer(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            ts = int(self._data.get("update_end_time") or 0)
+            if ts <= 0:
+                return None
+            return {
+                "end_time": ts,
+                "title": str(self._data.get("update_title") or "").strip(),
+                "source": "manual",
+            }
+
+    def set_update_timer(self, end_time: int, title: str = "") -> None:
+        with self._lock:
+            if int(end_time) > 0:
+                self._data["update_end_time"] = int(end_time)
+                self._data["update_title"] = str(title or "").strip()[:80]
+            else:
+                self._data.pop("update_end_time", None)
+                self._data.pop("update_title", None)
+            self._data["updated_at"] = int(time.time())
+            self._save_unlocked()
+
+    def clear_update_timer(self) -> None:
+        self.set_update_timer(0, "")
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._data)
+
 

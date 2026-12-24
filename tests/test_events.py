@@ -5,6 +5,7 @@ import datetime as dt
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -25,12 +26,16 @@ from formatter import (
     EMOJI_LUCK_ID,
     EMOJI_TIME_ID,
     EMOJI_XP_ID,
+    build_admin_panel_keyboard,
     build_play_keyboard,
+    fmt_countdown_ru,
     fmt_hms,
     format_event_post,
+    format_player_dashboard,
     format_status_message,
+    parse_update_timer_input,
 )
-from storage import ActiveMessagesStore, ChatMembersStore, EventStateStore, TargetStore
+from storage import ActiveMessagesStore, BotSettingsStore, ChatMembersStore, EventStateStore, TargetStore
 
 
 class TestIssekaiEventsBot(unittest.TestCase):
@@ -191,6 +196,150 @@ class TestIssekaiEventsBot(unittest.TestCase):
         scopes = [p["scope"]["type"] for m, p in calls if m == "setMyCommands"]
         self.assertIn("all_group_chats", scopes)
         self.assertIn("all_chat_administrators", scopes)
+
+    def test_settings_store_update_timer_parser_and_photo_event_flow(self) -> None:
+        now = int(dt.datetime(2026, 12, 24, 10, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+
+        # Relative timer parser
+        ts_rel, title_rel, err_rel = parse_update_timer_input("2д 5ч 30м - Новогодний Рейд", now)
+        self.assertIsNone(err_rel)
+        self.assertEqual(ts_rel, now + 2 * 86400 + 5 * 3600 + 30 * 60)
+        self.assertEqual(title_rel, "Новогодний Рейд")
+
+        # Absolute date parser with explicit UTC+5
+        ts_abs, title_abs, err_abs = parse_update_timer_input("31.12.2026 20:00 UTC+5 - Новый Год", now)
+        self.assertIsNone(err_abs)
+        expected_abs = int(dt.datetime(2026, 12, 31, 15, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        self.assertEqual(ts_abs, expected_abs)
+        self.assertEqual(title_abs, "Новый Год")
+
+        # Clear timer
+        ts_clr, _, err_clr = parse_update_timer_input("сброс", now)
+        self.assertIsNone(err_clr)
+        self.assertEqual(ts_clr, 0)
+
+        # Countdown formatting
+        self.assertEqual(fmt_countdown_ru(2 * 86400 + 3 * 3600 + 15 * 60), "2 дн. 3 ч. 15 мин.")
+        self.assertEqual(fmt_countdown_ru(7830), "2:10:30")
+
+        # Dashboard formatting
+        dash = format_player_dashboard(
+            online_playing=128,
+            active_map={"luck": {"mult": 2.0, "end_time": now + 3665}},
+            now_ts=now,
+            update_timer={"end_time": now + 90000, "title": "Новогодний Рейд"},
+            use_custom_emoji=False,
+        )
+        self.assertIn("128", dash)
+        self.assertIn("Х2 УДАЧИ", dash)
+        self.assertIn("1:01:05", dash)
+        self.assertIn("Новогодний Рейд", dash)
+        self.assertIn("1 дн. 1 ч. 0 мин.", dash)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = BotSettingsStore(os.path.join(tmp, "settings.json"))
+            self.assertIsNone(settings.get_event_photo())
+            settings.set_event_photo("AgACAgIAAxkBA_test_photo")
+            settings.set_update_timer(now + 7200, "Christmas Raid")
+
+            # Reload from disk
+            settings2 = BotSettingsStore(os.path.join(tmp, "settings.json"))
+            self.assertEqual(settings2.get_event_photo(), "AgACAgIAAxkBA_test_photo")
+            self.assertEqual(settings2.get_update_timer()["title"], "Christmas Raid")
+
+            # End-to-end bot flow: creator admin panel vs player DM + photo event post + caption live timer
+            sent = []
+
+            class _MockTG:
+                bot_id = 99
+                bot_username = "issekai_bot"
+                custom_emoji_text_ok = False
+                custom_emoji_btn_ok = False
+
+                def send_html(self, chat_id, text, reply_markup=None, **kw):
+                    sent.append(("sendMessage", chat_id, text, reply_markup))
+                    return {"ok": True, "result": {"message_id": len(sent)}}
+
+                def send_photo(self, chat_id, photo, caption, reply_markup=None, **kw):
+                    sent.append(("sendPhoto", chat_id, photo, caption, reply_markup))
+                    return {"ok": True, "result": {"message_id": len(sent)}}
+
+                def edit_html(self, chat_id, message_id, text, reply_markup=None, **kw):
+                    sent.append(("editMessageText", chat_id, message_id, text, reply_markup))
+                    return {"ok": True, "result": True}
+
+                def edit_caption(self, chat_id, message_id, caption, reply_markup=None):
+                    sent.append(("editMessageCaption", chat_id, message_id, caption, reply_markup))
+                    return {"ok": True, "result": True}
+
+                def answer_callback_query(self, cb_id, text=None, show_alert=False):
+                    sent.append(("answerCallbackQuery", cb_id, text))
+                    return {"ok": True, "result": True}
+
+            class _MockStats:
+                def get_online_stats(self, force=False):
+                    return {"ok": True, "playing": 77}
+
+                def get_next_roblox_event(self, force=False):
+                    return None
+
+            bot = EventBroadcasterBot.__new__(EventBroadcasterBot)
+            bot.tg = _MockTG()
+            bot.targets = TargetStore(os.path.join(tmp, "targets.json"))
+            bot.state_store = EventStateStore(os.path.join(tmp, "state.json"))
+            bot.active_msgs = ActiveMessagesStore(os.path.join(tmp, "active.json"))
+            bot.members = ChatMembersStore(os.path.join(tmp, "members.json"))
+            bot.settings = settings2
+            bot.game_stats = _MockStats()
+            bot.tracker = GlobalEventTracker(bot.state_store, ds_client=None, enable_weekend_schedule=False)
+            bot.admin_ids = {555}
+            bot.game_url = "https://www.roblox.com/games/75491047518678"
+            bot.tz_offset_hours = 3
+            bot.timer_min_interval = 5
+            bot._stop = __import__("threading").Event()
+            bot._broadcast_lock = __import__("threading").Lock()
+            bot._last_ping_at = {}
+            bot._admin_pending_action = {}
+
+            # 1) Creator writes in DM -> gets Admin Panel with inline buttons
+            bot.handle_message({"chat": {"id": 555, "type": "private"}, "from": {"id": 555}, "text": "привет"})
+            self.assertEqual(sent[-1][0], "sendMessage")
+            self.assertIn("Админ-панель", sent[-1][2])
+            self.assertEqual(sent[-1][3], build_admin_panel_keyboard(has_photo=True, has_manual_timer=True))
+
+            # 2) Creator clicks "Изменить фото" -> sends new photo -> saved!
+            bot.handle_callback_query({
+                "id": "cb1",
+                "data": "admin:set_photo",
+                "from": {"id": 555},
+                "message": {"chat": {"id": 555, "type": "private"}, "message_id": 1},
+            })
+            bot.handle_message({
+                "chat": {"id": 555, "type": "private"},
+                "from": {"id": 555},
+                "photo": [{"file_id": "small_id"}, {"file_id": "new_hd_photo_id"}],
+            })
+            self.assertEqual(bot.settings.get_event_photo(), "new_hd_photo_id")
+
+            # 3) Regular player writes in DM -> gets Photo + Online (77) + Events + Update Timer + Play Button
+            bot.handle_message({"chat": {"id": 999, "type": "private"}, "from": {"id": 999}, "text": "/start"})
+            self.assertEqual(sent[-1][0], "sendPhoto")
+            self.assertEqual(sent[-1][2], "new_hd_photo_id")
+            self.assertIn("Онлайн в игре: 77", sent[-1][3])
+            self.assertIn("Christmas Raid", sent[-1][3])
+            self.assertEqual(sent[-1][4]["inline_keyboard"][0][0]["url"], bot.game_url)
+
+            # 4) Event post with photo -> live timer tick uses editMessageCaption!
+            now_real = int(time.time())
+            bot._send_event_to_chat(-100123, "luck", 2.0, now_real + 600, now_real)
+            self.assertEqual(sent[-1][0], "sendPhoto")
+            self.assertEqual(sent[-1][2], "new_hd_photo_id")
+            rec = bot.active_msgs.list_all()[0]
+            self.assertTrue(rec["has_photo"])
+            # Force next_edit_at into the past and mutate last_text so tick edits caption
+            bot.active_msgs.mark_edited(-100123, rec["message_id"], "old_caption", 0.0)
+            bot._timer_tick_once()
+            self.assertEqual(sent[-1][0], "editMessageCaption")
 
 
 if __name__ == "__main__":
