@@ -630,10 +630,12 @@ class EventBroadcasterBot:
             time.sleep(0.05)
 
     def _get_effective_update_timer(self, force_roblox: bool = False) -> Optional[Dict[str, Any]]:
-        manual = self.settings.get_update_timer()
-        if manual:
-            return manual
-        return self.game_stats.get_next_roblox_event(force=force_roblox)
+        # Primary source: official Roblox Experience Events (Virtual Events) of the game!
+        rbx_event = self.game_stats.get_next_roblox_event(force=force_roblox)
+        if rbx_event:
+            return rbx_event
+        # Fallback: optional manual timer from Admin Panel if no Roblox Event is scheduled
+        return self.settings.get_update_timer()
 
     def _send_player_dashboard(self, chat_id: int, force_stats: bool = False) -> Dict[str, Any]:
         now_ts = int(time.time())
@@ -678,7 +680,7 @@ class EventBroadcasterBot:
         live_cnt = len(self.active_msgs.list_all())
         has_photo = bool(self.settings.get_event_photo())
         manual_timer = self.settings.get_update_timer()
-        effective_timer = manual_timer or self.game_stats.get_next_roblox_event(force=force_stats)
+        effective_timer = self._get_effective_update_timer(force_roblox=force_stats)
         eff = self.tracker.get_effective_map(now_ts)
 
         txt = format_admin_panel_text(
@@ -1349,7 +1351,7 @@ class EventBroadcasterBot:
             stats = self.game_stats.get_online_stats(force=True)
             online = stats.get("playing") if stats.get("ok") else None
             eff = self.tracker.get_effective_map(now_ts)
-            upd = self._get_effective_update_timer()
+            upd = self._get_effective_update_timer(force_roblox=True)
             text = format_player_dashboard(online, eff, now_ts, upd, use_custom_emoji=self.tg.custom_emoji_text_ok)
             kb = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok, include_refresh=True)
             if mid:

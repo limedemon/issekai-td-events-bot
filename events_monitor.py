@@ -294,17 +294,17 @@ class GlobalEventTracker:
 
 
 class RobloxGameStatsClient:
-    """Fetches public live player count and optional scheduled Roblox experience events with caching."""
+    """Fetches public live player count and scheduled Roblox Experience Events (Virtual Events) with caching."""
 
     def __init__(
         self,
         universe_id: str,
         online_cache_ttl: int = 30,
-        events_cache_ttl: int = 180,
+        events_cache_ttl: int = 60,
     ) -> None:
         self.universe_id = str(universe_id).strip()
         self.online_cache_ttl = max(10, int(online_cache_ttl))
-        self.events_cache_ttl = max(30, int(events_cache_ttl))
+        self.events_cache_ttl = max(15, int(events_cache_ttl))
         self._session = requests.Session()
         self._online_cache: Dict[str, Any] = {"ok": False, "playing": None, "visits": None, "fetched_at": 0.0}
         self._event_cache: Dict[str, Any] = {"event": None, "fetched_at": 0.0}
@@ -339,47 +339,113 @@ class RobloxGameStatsClient:
         self._online_cache["fetched_at"] = now - (self.online_cache_ttl - 10)
         return dict(self._online_cache)
 
+    @staticmethod
+    def _parse_iso_utc(raw: Any) -> Optional[int]:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=dt.timezone.utc)
+            return int(parsed.timestamp())
+        except Exception:
+            return None
+
+    @classmethod
+    def pick_best_roblox_event(cls, items: List[Dict[str, Any]], now_ts: int) -> Optional[Dict[str, Any]]:
+        """Selects the nearest upcoming Roblox Experience Event (preferring update-tagged events),
+        or a currently active event if no upcoming event is scheduled."""
+        upcoming: List[Tuple[int, int, Dict[str, Any]]] = []
+        active_now: List[Tuple[int, Dict[str, Any]]] = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            status = str(item.get("eventStatus") or "").strip().lower()
+            if status in ("cancelled", "deleted", "unpublished", "draft", "rejected"):
+                continue
+
+            ev_time = item.get("eventTime") if isinstance(item.get("eventTime"), dict) else {}
+            start_ts = cls._parse_iso_utc(ev_time.get("startUtc") or item.get("startUtc") or item.get("startTime"))
+            end_ts = cls._parse_iso_utc(ev_time.get("endUtc") or item.get("endUtc") or item.get("endTime"))
+            if start_ts is None:
+                continue
+
+            title = str(item.get("displayTitle") or item.get("title") or "").strip()
+            cats = item.get("eventCategories") or []
+            cat_str = " ".join(
+                str(c.get("category") if isinstance(c, dict) else c).lower() for c in cats
+            ) if isinstance(cats, list) else str(cats).lower()
+            low_title = title.lower()
+            is_update_event = (
+                "update" in cat_str
+                or "content" in cat_str
+                or "обнов" in low_title
+                or "update" in low_title
+                or "upd" in low_title
+            )
+            ev_id = str(item.get("id") or "").strip()
+
+            if start_ts > now_ts:
+                priority = 0 if is_update_event else 1
+                upcoming.append((
+                    priority,
+                    start_ts,
+                    {
+                        "end_time": start_ts,
+                        "event_end_time": end_ts or 0,
+                        "title": title,
+                        "event_id": ev_id,
+                        "state": "upcoming",
+                        "source": "roblox",
+                    },
+                ))
+            elif end_ts is not None and end_ts > now_ts:
+                active_now.append((
+                    end_ts,
+                    {
+                        "end_time": end_ts,
+                        "event_start_time": start_ts,
+                        "title": title,
+                        "event_id": ev_id,
+                        "state": "active",
+                        "source": "roblox",
+                    },
+                ))
+
+        if upcoming:
+            upcoming.sort(key=lambda t: (t[0], t[1]))
+            return upcoming[0][2]
+        if active_now:
+            active_now.sort(key=lambda t: t[0])
+            return active_now[0][1]
+        return None
+
     def get_next_roblox_event(self, force: bool = False) -> Optional[Dict[str, Any]]:
         now = time.time()
         if not force and (now - float(self._event_cache.get("fetched_at", 0.0))) < self.events_cache_ttl:
             ev = self._event_cache.get("event")
             return dict(ev) if isinstance(ev, dict) else None
+
         found: Optional[Dict[str, Any]] = None
+        url = f"https://apis.roblox.com/virtual-events/v1/universes/{self.universe_id}/virtual-events"
+        # Pass fromUtc slightly in the past so currently-running events are also included
+        from_utc = dt.datetime.fromtimestamp(int(now) - 3600, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         try:
-            r = self._session.get(
-                f"https://apis.roblox.com/virtual-events/v1/universes/{self.universe_id}/virtual-events",
-                params={"limit": 10},
-                timeout=8,
-            )
+            r = self._session.get(url, params={"fromUtc": from_utc, "limit": 25}, timeout=10)
+            if r.status_code == 400:
+                # Fallback without fromUtc if Roblox changes query param validation
+                r = self._session.get(url, params={"limit": 25}, timeout=10)
             if r.status_code == 200:
                 payload = r.json()
                 items = payload.get("data") if isinstance(payload, dict) else None
                 if isinstance(items, list):
-                    now_ts = int(now)
-                    best_ts: Optional[int] = None
-                    best_title = ""
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        status = str(item.get("eventStatus") or "").lower()
-                        if status in ("cancelled", "deleted"):
-                            continue
-                        ev_time = item.get("eventTime") or {}
-                        start_iso = ev_time.get("startUtc")
-                        if not isinstance(start_iso, str) or not start_iso:
-                            continue
-                        try:
-                            parsed = dt.datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
-                            ts = int(parsed.timestamp())
-                        except Exception:
-                            continue
-                        if ts > now_ts and (best_ts is None or ts < best_ts):
-                            best_ts = ts
-                            best_title = str(item.get("title") or "").strip()
-                    if best_ts is not None:
-                        found = {"end_time": best_ts, "title": best_title, "source": "roblox"}
+                    found = self.pick_best_roblox_event(items, int(now))
+            else:
+                log.warning("Roblox virtual-events HTTP %s for universe %s", r.status_code, self.universe_id)
         except Exception as e:
-            log.debug("Optional Roblox virtual-events fetch skipped: %s", e)
+            log.warning("Roblox virtual-events fetch failed: %s", e)
+
         self._event_cache = {"event": found, "fetched_at": now}
         return dict(found) if found else None
 

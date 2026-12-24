@@ -338,10 +338,13 @@ def format_player_dashboard(
     if update_timer and int(update_timer.get("end_time") or 0) > 0:
         upd_end = int(update_timer["end_time"])
         upd_title = html.escape(str(update_timer.get("title") or "").strip())
+        upd_state = str(update_timer.get("state") or "upcoming")
         title_part = f" ({upd_title})" if upd_title else ""
         rem_upd = upd_end - now_ts
         lines.append("")
-        if rem_upd > 0:
+        if upd_state == "active" and rem_upd > 0:
+            lines.append(f"<b>🎉 Обнова{title_part} уже идёт! До конца: {tm} {fmt_countdown_ru(rem_upd)}</b>")
+        elif rem_upd > 0:
             lines.append(f"<b>🚀 До обновы{title_part}: {tm} {fmt_countdown_ru(rem_upd)}</b>")
         else:
             lines.append(f"<b>🎉 Обновление{title_part} уже вышло!</b>")
@@ -365,14 +368,17 @@ def format_admin_panel_text(
     if update_timer and int(update_timer.get("end_time") or 0) > 0:
         rem = int(update_timer["end_time"]) - now_ts
         title = html.escape(str(update_timer.get("title") or "").strip())
+        upd_state = str(update_timer.get("state") or "upcoming")
         t_suffix = f" ({title})" if title else ""
-        src_lbl = " [Roblox]" if update_timer.get("source") == "roblox" else ""
-        if rem > 0:
+        src_lbl = " [Roblox Event]" if update_timer.get("source") == "roblox" else " [вручную]"
+        if upd_state == "active" and rem > 0:
+            upd_str = f"идёт сейчас, до конца {fmt_countdown_ru(rem)}{t_suffix}{src_lbl}"
+        elif rem > 0:
             upd_str = f"через {fmt_countdown_ru(rem)}{t_suffix}{src_lbl}"
         else:
-            upd_str = f"уже наступило{t_suffix}"
+            upd_str = f"уже наступило{t_suffix}{src_lbl}"
     else:
-        upd_str = "❌ Не задан"
+        upd_str = "❌ Нет запланированного Roblox-эвента"
 
     active_evs: List[str] = []
     for kind in ("luck", "coins", "xp"):
