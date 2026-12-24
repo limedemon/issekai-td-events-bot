@@ -298,6 +298,7 @@ class TelegramClient:
         fallback_text: Optional[str] = None,
         fallback_markup: Optional[Dict[str, Any]] = None,
         reply_to_message_id: Optional[int] = None,
+        message_thread_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -310,6 +311,8 @@ class TelegramClient:
         if reply_to_message_id:
             payload["reply_to_message_id"] = int(reply_to_message_id)
             payload["allow_sending_without_reply"] = True
+        if message_thread_id:
+            payload["message_thread_id"] = int(message_thread_id)
 
         for attempt in range(3):
             res = self.call("sendMessage", payload, timeout=20)
@@ -366,6 +369,33 @@ class TelegramClient:
             return res["result"]
         return []
 
+    def set_my_commands(
+        self, commands: List[Dict[str, str]], scope: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"commands": commands}
+        if scope:
+            payload["scope"] = scope
+        return self.call("setMyCommands", payload, timeout=12)
+
+
+TELEGRAM_SYSTEM_USER_IDS = {777000, 1087968824, 136817688}
+
+DEFAULT_BOT_COMMANDS = [
+    {"command": "status", "description": "Показать активные эвенты"},
+    {"command": "start", "description": "О боте и список команд"},
+]
+
+GROUP_MEMBER_COMMANDS = [
+    {"command": "status", "description": "Показать активные эвенты"},
+]
+
+GROUP_ADMIN_COMMANDS = [
+    {"command": "status", "description": "Показать активные эвенты"},
+    {"command": "all", "description": "Тихо позвать всех участников чата"},
+    {"command": "mute", "description": "Отключить рассылку эвентов в чате"},
+    {"command": "unmute", "description": "Включить рассылку эвентов в чате"},
+]
+
 
 class EventBroadcasterBot:
     def __init__(self, cfg: Dict[str, Any]) -> None:
@@ -396,7 +426,23 @@ class EventBroadcasterBot:
     def is_admin_user(self, user_id: Optional[int]) -> bool:
         return user_id is not None and bool(self.admin_ids) and int(user_id) in self.admin_ids
 
-    def is_chat_admin(self, chat_id: int, user_id: Optional[int]) -> bool:
+    def is_chat_admin(
+        self, chat_id: int, user_id: Optional[int], msg: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        if isinstance(msg, dict):
+            sender_chat = msg.get("sender_chat")
+            if isinstance(sender_chat, dict) and "id" in sender_chat:
+                sc_id = int(sender_chat["id"])
+                # Anonymous admin posting on behalf of this group itself
+                if sc_id == int(chat_id):
+                    return True
+                # Channel admin posting in the linked discussion group as the linked channel
+                if sender_chat.get("type") == "channel":
+                    chat_res = self.tg.call("getChat", {"chat_id": chat_id}, timeout=10)
+                    if chat_res.get("ok") and isinstance(chat_res.get("result"), dict):
+                        linked_id = chat_res["result"].get("linked_chat_id")
+                        if linked_id is not None and int(linked_id) == sc_id:
+                            return True
         if user_id is None:
             return False
         if self.is_admin_user(user_id):
@@ -405,6 +451,21 @@ class EventBroadcasterBot:
         if res.get("ok") and isinstance(res.get("result"), dict):
             return res["result"].get("status") in ("administrator", "creator")
         return False
+
+    def setup_bot_commands(self) -> None:
+        """Registers Telegram quick-command menus (for all group members, group admins, and private chats)."""
+        scopes = [
+            ({"type": "default"}, DEFAULT_BOT_COMMANDS),
+            ({"type": "all_private_chats"}, DEFAULT_BOT_COMMANDS),
+            ({"type": "all_group_chats"}, GROUP_MEMBER_COMMANDS),
+            ({"type": "all_chat_administrators"}, GROUP_ADMIN_COMMANDS),
+        ]
+        for scope, cmds in scopes:
+            res = self.tg.set_my_commands(cmds, scope=scope)
+            if not res.get("ok"):
+                log.warning("setMyCommands failed for scope %s: %s", scope.get("type"), res.get("description"))
+            else:
+                log.info("Registered %d quick command(s) for scope=%s", len(cmds), scope.get("type"))
 
     def verify_and_register_chat(self, chat_ref: Any, follow_linked: bool = True) -> Optional[Dict[str, Any]]:
         if not self.tg.bot_id:
@@ -598,11 +659,12 @@ class EventBroadcasterBot:
     def _record_user_obj(self, chat_id: int, user_obj: Any) -> None:
         if not isinstance(user_obj, dict) or "id" not in user_obj:
             return
-        if user_obj.get("is_bot"):
+        uid = int(user_obj["id"])
+        if user_obj.get("is_bot") or uid in TELEGRAM_SYSTEM_USER_IDS:
             return
         self.members.upsert_member(
             chat_id=chat_id,
-            user_id=int(user_obj["id"]),
+            user_id=uid,
             username=user_obj.get("username"),
             first_name=user_obj.get("first_name"),
             is_bot=False,
@@ -631,8 +693,13 @@ class EventBroadcasterBot:
             self._record_user_obj(cid, user_obj)
 
     def handle_all_ping(self, cid: int, uid: Optional[int], msg: Dict[str, Any], raw_text: str) -> None:
-        if not self.is_chat_admin(cid, uid):
-            res = self.tg.send_html(cid, "<b>⛔ Только администраторы группы могут использовать /all.</b>")
+        thread_id = int(msg["message_thread_id"]) if msg.get("is_topic_message") and msg.get("message_thread_id") else None
+        if not self.is_chat_admin(cid, uid, msg=msg):
+            res = self.tg.send_html(
+                cid,
+                "<b>⛔ Только администраторы группы могут использовать /all.</b>",
+                message_thread_id=thread_id,
+            )
             if res.get("ok") and isinstance(res.get("result"), dict):
                 warn_mid = int(res["result"]["message_id"])
                 threading.Timer(6.0, lambda: self.tg.delete_message(cid, warn_mid)).start()
@@ -642,7 +709,11 @@ class EventBroadcasterBot:
         elapsed = now - self._last_ping_at.get(cid, 0.0)
         if elapsed < PING_COOLDOWN_SEC:
             left = max(1, int(math.ceil(PING_COOLDOWN_SEC - elapsed)))
-            res = self.tg.send_html(cid, f"<b>⏳ Подождите {left} сек. перед следующим /all.</b>")
+            res = self.tg.send_html(
+                cid,
+                f"<b>⏳ Подождите {left} сек. перед следующим /all.</b>",
+                message_thread_id=thread_id,
+            )
             if res.get("ok") and isinstance(res.get("result"), dict):
                 warn_mid = int(res["result"]["message_id"])
                 threading.Timer(5.0, lambda: self.tg.delete_message(cid, warn_mid)).start()
@@ -651,16 +722,21 @@ class EventBroadcasterBot:
 
         # Sync all current admins so even silent admins are guaranteed to get pinged
         self.sync_group_admins(cid)
-        known = self.members.list_members(cid, exclude_user_id=uid)
+        exclude_uid = None if (uid in TELEGRAM_SYSTEM_USER_IDS) else uid
+        known = self.members.list_members(cid, exclude_user_id=exclude_uid)
         user_ids = [int(m["user_id"]) for m in known]
         chunks = build_invisible_ping_chunks(user_ids, PING_CHUNK_SIZE)
+        log.info("/all invoked in chat %s by uid=%s -> %d target(s) in %d chunk(s)", cid, uid, len(user_ids), len(chunks))
 
         # Extract custom announcement text right after `/all[@bot]` (preserves newlines!)
         parts = raw_text.split(None, 1)
         custom_note = parts[1].strip() if len(parts) > 1 else ""
 
+        sender_chat = msg.get("sender_chat") if isinstance(msg.get("sender_chat"), dict) else None
         sender = msg.get("from") or {}
-        if sender.get("username"):
+        if sender_chat:
+            caller_lbl = html.escape(str(sender_chat.get("title") or "Админ"))
+        elif sender.get("username"):
             caller_lbl = f"@{html.escape(str(sender['username']))}"
         else:
             caller_lbl = html.escape(str(sender.get("first_name") or "Админ"))
@@ -680,6 +756,7 @@ class EventBroadcasterBot:
                 cid,
                 "<b>📢 Общий сбор!</b>\n<i>Пока в базе нет других участников — бот автоматически запоминает всех, кто пишет в чат или является админом.</i>",
                 reply_to_message_id=reply_to_id,
+                message_thread_id=thread_id,
             )
             return
 
@@ -690,14 +767,14 @@ class EventBroadcasterBot:
 
         # 1st batch of invisible mentions goes directly into the single clean visible announcement!
         main_text = f"{header}{chunks[0]}"
-        self.tg.send_html(cid, main_text, reply_to_message_id=reply_to_id)
+        self.tg.send_html(cid, main_text, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
 
         # Extra batches (>5 members): send tiny ping carriers and auto-delete them right away so chat stays 100% clean!
         if len(chunks) > 1:
             def _dispatch_extra_batches(extra_chunks: List[str]) -> None:
                 sent_ids: List[int] = []
                 for ch in extra_chunks:
-                    res = self.tg.send_html(cid, f"<b>🔔</b>{ch}")
+                    res = self.tg.send_html(cid, f"<b>🔔</b>{ch}", message_thread_id=thread_id)
                     if res.get("ok") and isinstance(res.get("result"), dict):
                         sent_ids.append(int(res["result"]["message_id"]))
                     time.sleep(0.18)
@@ -806,6 +883,8 @@ class EventBroadcasterBot:
             )
             return
 
+        thread_id = int(msg["message_thread_id"]) if msg.get("is_topic_message") and msg.get("message_thread_id") else None
+
         if raw_cmd in ("/status", "/events"):
             now_ts = int(time.time())
             eff = self.tracker.get_effective_map(now_ts)
@@ -815,6 +894,7 @@ class EventBroadcasterBot:
                 reply_markup=build_play_keyboard(self.game_url, self.tg.custom_emoji_btn_ok),
                 fallback_text=format_status_message(eff, now_ts, self.tracker.enable_weekend_schedule, False),
                 fallback_markup=build_play_keyboard(self.game_url, False),
+                message_thread_id=thread_id,
             )
             return
 
@@ -823,8 +903,12 @@ class EventBroadcasterBot:
             return
 
         if raw_cmd in ("/mute", "/unmute") and ctype in ("group", "supergroup"):
-            if not self.is_chat_admin(cid, uid):
-                self.tg.send_html(cid, "<b>⛔ Только администраторы группы могут менять настройки.</b>")
+            if not self.is_chat_admin(cid, uid, msg=msg):
+                self.tg.send_html(
+                    cid,
+                    "<b>⛔ Только администраторы группы могут менять настройки.</b>",
+                    message_thread_id=thread_id,
+                )
                 return
             mute = raw_cmd == "/mute"
             if self.targets.get(cid) is None:
@@ -1179,6 +1263,7 @@ class EventBroadcasterBot:
             sys.exit(1)
 
         log.info("Logged in as @%s (id=%s)", self.tg.bot_username, self.tg.bot_id)
+        self.setup_bot_commands()
         self.sync_all_known_chats()
         http_srv = self._start_http_server_if_enabled()
 

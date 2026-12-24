@@ -9,7 +9,15 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from bot import INVISIBLE_MENTION_CHAR, build_invisible_ping_chunks, compute_adaptive_edit_interval, member_can_write
+from bot import (
+    GROUP_ADMIN_COMMANDS,
+    GROUP_MEMBER_COMMANDS,
+    INVISIBLE_MENTION_CHAR,
+    EventBroadcasterBot,
+    build_invisible_ping_chunks,
+    compute_adaptive_edit_interval,
+    member_can_write,
+)
 from events_monitor import GlobalEventTracker, get_weekend_event_schedule, merge_event
 from formatter import (
     EMOJI_COINS_ID,
@@ -141,6 +149,48 @@ class TestIssekaiEventsBot(unittest.TestCase):
         self.assertEqual(chunks[2].count("tg://user?id="), 2)
         self.assertIn(INVISIBLE_MENTION_CHAR, chunks[0])
         self.assertNotIn("@", chunks[0])
+
+    def test_quick_commands_and_anonymous_admin(self) -> None:
+        # /status must be exposed in quick commands for ALL group members, and /all for group admins
+        self.assertIn("status", [c["command"] for c in GROUP_MEMBER_COMMANDS])
+        admin_cmds = [c["command"] for c in GROUP_ADMIN_COMMANDS]
+        self.assertIn("status", admin_cmds)
+        self.assertIn("all", admin_cmds)
+
+        # Verify anonymous group admin and linked-channel admin recognition + setMyCommands registration
+        calls = []
+
+        class _FakeTG:
+            bot_id = 1
+            bot_username = "test_bot"
+
+            def call(self, method, payload=None, timeout=10):
+                calls.append((method, payload))
+                if method == "getChat":
+                    return {"ok": True, "result": {"id": -1001, "linked_chat_id": -10099}}
+                if method == "getChatMember":
+                    return {"ok": True, "result": {"status": "member"}}
+                return {"ok": True, "result": True}
+
+            def set_my_commands(self, commands, scope=None):
+                calls.append(("setMyCommands", {"commands": commands, "scope": scope}))
+                return {"ok": True, "result": True}
+
+        bot = EventBroadcasterBot.__new__(EventBroadcasterBot)
+        bot.tg = _FakeTG()
+        bot.admin_ids = set()
+
+        # Anonymous admin (sender_chat.id == chat_id)
+        self.assertTrue(bot.is_chat_admin(-1001, 1087968824, msg={"sender_chat": {"id": -1001, "type": "supergroup"}}))
+        # Linked channel admin (sender_chat.id == linked_chat_id)
+        self.assertTrue(bot.is_chat_admin(-1001, 136817688, msg={"sender_chat": {"id": -10099, "type": "channel"}}))
+        # Unrelated channel sender must NOT be treated as admin
+        self.assertFalse(bot.is_chat_admin(-1001, 136817688, msg={"sender_chat": {"id": -10077, "type": "channel"}}))
+
+        bot.setup_bot_commands()
+        scopes = [p["scope"]["type"] for m, p in calls if m == "setMyCommands"]
+        self.assertIn("all_group_chats", scopes)
+        self.assertIn("all_chat_administrators", scopes)
 
 
 if __name__ == "__main__":
