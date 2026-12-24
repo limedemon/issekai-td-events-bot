@@ -481,15 +481,18 @@ class TelegramClient:
 TELEGRAM_SYSTEM_USER_IDS = {777000, 1087968824, 136817688}
 
 DEFAULT_BOT_COMMANDS = [
+    {"command": "game", "description": "Карточка игры: онлайн, эвенты и обновы"},
     {"command": "status", "description": "Показать активные эвенты"},
     {"command": "start", "description": "О боте и список команд"},
 ]
 
 GROUP_MEMBER_COMMANDS = [
+    {"command": "game", "description": "Карточка игры: онлайн, эвенты и обновы"},
     {"command": "status", "description": "Показать активные эвенты"},
 ]
 
 GROUP_ADMIN_COMMANDS = [
+    {"command": "game", "description": "Карточка игры: онлайн, эвенты и обновы"},
     {"command": "status", "description": "Показать активные эвенты"},
     {"command": "all", "description": "Тихо позвать всех участников чата"},
     {"command": "mute", "description": "Отключить рассылку эвентов в чате"},
@@ -645,7 +648,12 @@ class EventBroadcasterBot:
         events = self._get_effective_update_events(force_roblox=force_roblox)
         return events[0] if events else None
 
-    def _send_player_dashboard(self, chat_id: int, force_stats: bool = False) -> Dict[str, Any]:
+    def _send_player_dashboard(
+        self,
+        chat_id: int,
+        force_stats: bool = False,
+        message_thread_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         now_ts = int(time.time())
         stats = self.game_stats.get_online_stats(force=force_stats)
         online = stats.get("playing") if stats.get("ok") else None
@@ -676,6 +684,7 @@ class EventBroadcasterBot:
                 reply_markup=kb,
                 fallback_caption=fb_text,
                 fallback_markup=fb_kb,
+                message_thread_id=message_thread_id,
             )
             if res.get("ok"):
                 return res
@@ -687,6 +696,7 @@ class EventBroadcasterBot:
             reply_markup=kb,
             fallback_text=fb_text,
             fallback_markup=fb_kb,
+            message_thread_id=message_thread_id,
         )
 
     def _build_admin_panel(self, force_stats: bool = False) -> Tuple[str, Dict[str, Any]]:
@@ -1219,7 +1229,7 @@ class EventBroadcasterBot:
                 else:
                     self._send_player_dashboard(cid)
                 return
-            reply = "<b>⚔️ Бот глобальных эвентов активен! /status — текущие эвенты, /all [текст] — тихий пинг всех (админ), /mute — пауза.</b>"
+            reply = "<b>⚔️ Бот глобальных эвентов активен! /game — карточка игры, /status — текущие эвенты, /all [текст] — тихий пинг всех (админ), /mute — пауза.</b>"
             self.tg.send_html(
                 cid,
                 reply,
@@ -1229,6 +1239,10 @@ class EventBroadcasterBot:
             return
 
         thread_id = int(msg["message_thread_id"]) if msg.get("is_topic_message") and msg.get("message_thread_id") else None
+
+        if raw_cmd == "/game":
+            self._send_player_dashboard(cid, message_thread_id=thread_id)
+            return
 
         if raw_cmd in ("/status", "/events"):
             now_ts = int(time.time())
