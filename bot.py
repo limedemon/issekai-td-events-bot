@@ -629,23 +629,27 @@ class EventBroadcasterBot:
             self.verify_and_register_chat(int(rec["chat_id"]))
             time.sleep(0.05)
 
+    def _get_effective_update_events(self, force_roblox: bool = False) -> List[Dict[str, Any]]:
+        # Primary source: ALL active & upcoming Roblox Experience Events of the game!
+        rbx_events = self.game_stats.get_roblox_events(force=force_roblox)
+        if rbx_events:
+            return rbx_events
+        manual = self.settings.get_update_timer()
+        return [manual] if manual else []
+
     def _get_effective_update_timer(self, force_roblox: bool = False) -> Optional[Dict[str, Any]]:
-        # Primary source: official Roblox Experience Events (Virtual Events) of the game!
-        rbx_event = self.game_stats.get_next_roblox_event(force=force_roblox)
-        if rbx_event:
-            return rbx_event
-        # Fallback: optional manual timer from Admin Panel if no Roblox Event is scheduled
-        return self.settings.get_update_timer()
+        events = self._get_effective_update_events(force_roblox=force_roblox)
+        return events[0] if events else None
 
     def _send_player_dashboard(self, chat_id: int, force_stats: bool = False) -> Dict[str, Any]:
         now_ts = int(time.time())
         stats = self.game_stats.get_online_stats(force=force_stats)
         online = stats.get("playing") if stats.get("ok") else None
         eff = self.tracker.get_effective_map(now_ts)
-        upd = self._get_effective_update_timer(force_roblox=force_stats)
+        upd_events = self._get_effective_update_events(force_roblox=force_stats)
 
-        text = format_player_dashboard(online, eff, now_ts, upd, use_custom_emoji=self.tg.custom_emoji_text_ok)
-        fb_text = format_player_dashboard(online, eff, now_ts, upd, use_custom_emoji=False)
+        text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=self.tg.custom_emoji_text_ok)
+        fb_text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=False)
         kb = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok, include_refresh=True)
         fb_kb = build_play_keyboard(self.game_url, use_custom_emoji=False, include_refresh=True)
 
@@ -1351,8 +1355,8 @@ class EventBroadcasterBot:
             stats = self.game_stats.get_online_stats(force=True)
             online = stats.get("playing") if stats.get("ok") else None
             eff = self.tracker.get_effective_map(now_ts)
-            upd = self._get_effective_update_timer(force_roblox=True)
-            text = format_player_dashboard(online, eff, now_ts, upd, use_custom_emoji=self.tg.custom_emoji_text_ok)
+            upd_events = self._get_effective_update_events(force_roblox=True)
+            text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=self.tg.custom_emoji_text_ok)
             kb = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok, include_refresh=True)
             if mid:
                 if is_photo_msg:

@@ -280,6 +280,9 @@ class TestIssekaiEventsBot(unittest.TestCase):
                 def get_online_stats(self, force=False):
                     return {"ok": True, "playing": 77}
 
+                def get_roblox_events(self, force=False):
+                    return []
+
                 def get_next_roblox_event(self, force=False):
                     return None
 
@@ -352,31 +355,34 @@ class TestIssekaiEventsBot(unittest.TestCase):
                 "eventTime": {"startUtc": "2026-12-25T12:00:00Z", "endUtc": "2026-12-26T12:00:00Z"},
             },
             {
-                "id": "11",
-                "title": "Mini Q&A",
-                "displayTitle": "Dev Stream",
-                "eventStatus": "active",
-                "eventCategories": [{"category": "hangout"}],
-                "eventTime": {"startUtc": "2026-12-25T15:00:00Z", "endUtc": "2026-12-25T17:00:00Z"},
-            },
-            {
                 "id": "12",
-                "title": "Internal Christmas Raid",
-                "displayTitle": "Christmas Raid Update!",
+                "title": "Internal Part 2",
+                "displayTitle": "2027 EVENT (PART 2)!",
                 "eventStatus": "active",
-                "eventCategories": [{"category": "contentUpdate"}],
                 "eventTime": {"startUtc": "2026-12-27T18:00:00Z", "endUtc": "2026-12-30T18:00:00Z"},
             },
+            {
+                "id": "11",
+                "title": "Internal Part 1",
+                "displayTitle": "2027 EVENT (PART 1)!",
+                "eventStatus": "active",
+                "eventTime": {"startUtc": "2026-12-25T16:00:00Z", "endUtc": "2026-12-26T16:00:00Z"},
+            },
         ]
-        # Must prefer the contentUpdate event over an earlier non-update event and ignore cancelled ones
-        picked = RobloxGameStatsClient.pick_best_roblox_event(sample_items, now)
-        self.assertIsNotNone(picked)
-        assert picked is not None
-        self.assertEqual(picked["title"], "Christmas Raid Update!")
-        self.assertEqual(picked["state"], "upcoming")
-        self.assertEqual(picked["source"], "roblox")
+        # Must ignore cancelled events and return all upcoming events chronologically!
+        evs = RobloxGameStatsClient.extract_roblox_events(sample_items, now)
+        self.assertEqual(len(evs), 2)
+        self.assertEqual(evs[0]["title"], "2027 EVENT (PART 1)!")
+        self.assertEqual(evs[1]["title"], "2027 EVENT (PART 2)!")
 
-        # Currently running Roblox event when no upcoming events exist
+        dash = format_player_dashboard(50, {}, now, evs, use_custom_emoji=False)
+        self.assertIn("До обновления:", dash)
+        self.assertIn("============================", dash)
+        self.assertIn("1) <b>2027 EVENT (PART 1)!</b>", dash)
+        self.assertIn("2) <b>2027 EVENT (PART 2)!</b>", dash)
+        self.assertIn("- ⏳ 1 дн. 4 ч. 0 мин.", dash)
+
+        # Currently running Roblox event
         running_only = [
             {
                 "id": "13",
@@ -385,12 +391,12 @@ class TestIssekaiEventsBot(unittest.TestCase):
                 "eventTime": {"startUtc": "2026-12-24T10:00:00Z", "endUtc": "2026-12-24T20:00:00Z"},
             }
         ]
-        picked_active = RobloxGameStatsClient.pick_best_roblox_event(running_only, now)
-        assert picked_active is not None
-        self.assertEqual(picked_active["state"], "active")
-        self.assertEqual(picked_active["title"], "New Year Raid")
-        dash = format_player_dashboard(50, {}, now, picked_active, use_custom_emoji=False)
-        self.assertIn("Обнова (New Year Raid) уже идёт!", dash)
+        picked_active = RobloxGameStatsClient.extract_roblox_events(running_only, now)
+        self.assertEqual(len(picked_active), 1)
+        self.assertEqual(picked_active[0]["state"], "active")
+        dash2 = format_player_dashboard(50, {}, now, picked_active, use_custom_emoji=False)
+        self.assertIn("1) <b>New Year Raid</b>", dash2)
+        self.assertIn("идёт сейчас", dash2)
 
 
 if __name__ == "__main__":

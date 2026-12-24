@@ -352,11 +352,10 @@ class RobloxGameStatsClient:
             return None
 
     @classmethod
-    def pick_best_roblox_event(cls, items: List[Dict[str, Any]], now_ts: int) -> Optional[Dict[str, Any]]:
-        """Selects the nearest upcoming Roblox Experience Event (preferring update-tagged events),
-        or a currently active event if no upcoming event is scheduled."""
-        upcoming: List[Tuple[int, int, Dict[str, Any]]] = []
-        active_now: List[Tuple[int, Dict[str, Any]]] = []
+    def extract_roblox_events(cls, items: List[Dict[str, Any]], now_ts: int) -> List[Dict[str, Any]]:
+        """Extracts ALL active and upcoming published Roblox Experience Events sorted chronologically."""
+        upcoming: List[Dict[str, Any]] = []
+        active_now: List[Dict[str, Any]] = []
 
         for item in items:
             if not isinstance(item, dict):
@@ -372,80 +371,67 @@ class RobloxGameStatsClient:
                 continue
 
             title = str(item.get("displayTitle") or item.get("title") or "").strip()
-            cats = item.get("eventCategories") or []
-            cat_str = " ".join(
-                str(c.get("category") if isinstance(c, dict) else c).lower() for c in cats
-            ) if isinstance(cats, list) else str(cats).lower()
-            low_title = title.lower()
-            is_update_event = (
-                "update" in cat_str
-                or "content" in cat_str
-                or "обнов" in low_title
-                or "update" in low_title
-                or "upd" in low_title
-            )
             ev_id = str(item.get("id") or "").strip()
 
             if start_ts > now_ts:
-                priority = 0 if is_update_event else 1
-                upcoming.append((
-                    priority,
-                    start_ts,
-                    {
-                        "end_time": start_ts,
-                        "event_end_time": end_ts or 0,
-                        "title": title,
-                        "event_id": ev_id,
-                        "state": "upcoming",
-                        "source": "roblox",
-                    },
-                ))
+                upcoming.append({
+                    "end_time": start_ts,
+                    "event_end_time": end_ts or 0,
+                    "title": title,
+                    "event_id": ev_id,
+                    "state": "upcoming",
+                    "source": "roblox",
+                })
             elif end_ts is not None and end_ts > now_ts:
-                active_now.append((
-                    end_ts,
-                    {
-                        "end_time": end_ts,
-                        "event_start_time": start_ts,
-                        "title": title,
-                        "event_id": ev_id,
-                        "state": "active",
-                        "source": "roblox",
-                    },
-                ))
+                active_now.append({
+                    "end_time": end_ts,
+                    "event_start_time": start_ts,
+                    "title": title,
+                    "event_id": ev_id,
+                    "state": "active",
+                    "source": "roblox",
+                })
 
-        if upcoming:
-            upcoming.sort(key=lambda t: (t[0], t[1]))
-            return upcoming[0][2]
-        if active_now:
-            active_now.sort(key=lambda t: t[0])
-            return active_now[0][1]
-        return None
+        active_now.sort(key=lambda e: int(e["end_time"]))
+        upcoming.sort(key=lambda e: int(e["end_time"]))
+        return active_now + upcoming
 
-    def get_next_roblox_event(self, force: bool = False) -> Optional[Dict[str, Any]]:
+    @classmethod
+    def pick_best_roblox_event(cls, items: List[Dict[str, Any]], now_ts: int) -> Optional[Dict[str, Any]]:
+        events = cls.extract_roblox_events(items, now_ts)
+        return events[0] if events else None
+
+    def get_roblox_events(self, force: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
         if not force and (now - float(self._event_cache.get("fetched_at", 0.0))) < self.events_cache_ttl:
-            ev = self._event_cache.get("event")
-            return dict(ev) if isinstance(ev, dict) else None
+            cached = self._event_cache.get("events")
+            return [dict(e) for e in cached] if isinstance(cached, list) else []
 
-        found: Optional[Dict[str, Any]] = None
+        found: List[Dict[str, Any]] = []
         url = f"https://apis.roblox.com/virtual-events/v1/universes/{self.universe_id}/virtual-events"
-        # Pass fromUtc slightly in the past so currently-running events are also included
         from_utc = dt.datetime.fromtimestamp(int(now) - 3600, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         try:
             r = self._session.get(url, params={"fromUtc": from_utc, "limit": 25}, timeout=10)
             if r.status_code == 400:
-                # Fallback without fromUtc if Roblox changes query param validation
                 r = self._session.get(url, params={"limit": 25}, timeout=10)
             if r.status_code == 200:
                 payload = r.json()
                 items = payload.get("data") if isinstance(payload, dict) else None
                 if isinstance(items, list):
-                    found = self.pick_best_roblox_event(items, int(now))
+                    found = self.extract_roblox_events(items, int(now))
             else:
                 log.warning("Roblox virtual-events HTTP %s for universe %s", r.status_code, self.universe_id)
         except Exception as e:
             log.warning("Roblox virtual-events fetch failed: %s", e)
 
-        self._event_cache = {"event": found, "fetched_at": now}
-        return dict(found) if found else None
+        self._event_cache = {
+            "events": found,
+            "event": found[0] if found else None,
+            "fetched_at": now,
+        }
+        return [dict(e) for e in found]
+
+    def get_next_roblox_event(self, force: bool = False) -> Optional[Dict[str, Any]]:
+        events = self.get_roblox_events(force=force)
+        return events[0] if events else None
 

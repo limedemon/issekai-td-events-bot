@@ -307,7 +307,7 @@ def format_player_dashboard(
     online_playing: Optional[int],
     active_map: Dict[str, Dict[str, Any]],
     now_ts: int,
-    update_timer: Optional[Dict[str, Any]] = None,
+    update_timer: Any = None,
     use_custom_emoji: bool = True,
 ) -> str:
     """Rich compact player card shown in private chat (with attached notification photo + play link)."""
@@ -341,19 +341,29 @@ def format_player_dashboard(
     if not any_active:
         lines.append("<b>• Сейчас активных эвентов нет</b>")
 
-    if update_timer and int(update_timer.get("end_time") or 0) > 0:
-        upd_end = int(update_timer["end_time"])
-        upd_title = html.escape(str(update_timer.get("title") or "").strip())
-        upd_state = str(update_timer.get("state") or "upcoming")
-        title_part = f" ({upd_title})" if upd_title else ""
-        rem_upd = upd_end - now_ts
-        lines.append("")
-        if upd_state == "active" and rem_upd > 0:
-            lines.append(f"<b>{rkt} Обнова{title_part} уже идёт! До конца: {tm} {fmt_countdown_ru(rem_upd)}</b>")
-        elif rem_upd > 0:
-            lines.append(f"<b>{rkt} До обновы{title_part}: {tm} {fmt_countdown_ru(rem_upd)}</b>")
-        else:
-            lines.append(f"<b>{rkt} Обновление{title_part} уже вышло!</b>")
+    # Normalize update_timer into a list of 0..N Roblox/manual update events
+    events_list: List[Dict[str, Any]] = []
+    if isinstance(update_timer, list):
+        events_list = [e for e in update_timer if isinstance(e, dict) and int(e.get("end_time") or 0) > 0]
+    elif isinstance(update_timer, dict) and int(update_timer.get("end_time") or 0) > 0:
+        events_list = [update_timer]
+
+    if events_list:
+        sep = "============================"
+        lines.extend(["", f"<b>{rkt} До обновления:</b>", sep])
+        for idx, ev_item in enumerate(events_list[:6], start=1):
+            upd_end = int(ev_item["end_time"])
+            upd_title = html.escape(str(ev_item.get("title") or "Обновление").strip())
+            upd_state = str(ev_item.get("state") or "upcoming")
+            rem_upd = upd_end - now_ts
+            lines.append(f"{idx}) <b>{upd_title}</b>")
+            if upd_state == "active" and rem_upd > 0:
+                lines.append(f"- {tm} идёт сейчас (до конца: {fmt_countdown_ru(rem_upd)})")
+            elif rem_upd > 0:
+                lines.append(f"- {tm} {fmt_countdown_ru(rem_upd)}")
+            else:
+                lines.append(f"- {tm} уже вышло!")
+            lines.append(sep)
 
     return "\n".join(lines)
 
