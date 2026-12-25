@@ -1488,9 +1488,22 @@ class EventBroadcasterBot:
             self.process_poll_cycle()
             active = len(self.targets.get_broadcast_targets())
             ds_mode = "Roblox Open Cloud API + Weekend Auto" if self.ds_client.configured else "Только Weekend Auto (ROBLOX_API_KEY не задан)"
+            ds_stat = html.escape(str(getattr(self.ds_client, "last_status", "unknown")))
+            eff = self.tracker.get_effective_map(int(time.time()))
+            ev_lines = []
+            for k in ("coins", "luck", "xp"):
+                e_info = eff.get(k) or {}
+                if e_info.get("active"):
+                    rem = max(0, int(e_info.get("end_time", 0)) - int(time.time()))
+                    ev_lines.append(f"  • {k}: x{e_info.get('mult'):g} ({e_info.get('source')}, {rem // 60}м)")
+            ev_txt = "\n".join(ev_lines) if ev_lines else "  • нет активных"
             self.tg.send_html(
                 cid,
-                f"<b>✅ Проверка завершена!</b>\n• Активных групп/ТГК: <b>{active}</b>\n• Источник: <b>{ds_mode}</b>",
+                f"<b>✅ Проверка завершена!</b>\n"
+                f"• Активных групп/ТГК: <b>{active}</b>\n"
+                f"• Источник: <b>{ds_mode}</b>\n"
+                f"• Статус API: <code>{ds_stat}</code>\n"
+                f"• Ивенты сейчас:\n{ev_txt}",
             )
             return
 

@@ -72,6 +72,8 @@ class RobloxDataStoreClient:
         self._session.headers.update({"x-api-key": self.api_key})
         self._use_v2 = False
         self._last_err_log = 0.0
+        self.last_status: str = "Not polled yet"
+        self.last_error: str = ""
 
     @property
     def configured(self) -> bool:
@@ -136,31 +138,50 @@ class RobloxDataStoreClient:
 
     def read_entry(self, entry_key: str) -> Optional[Tuple[float, int]]:
         if not self.configured:
+            self.last_status = "ROBLOX_API_KEY not set"
             return (1.0, 0)
         try:
             if not self._use_v2:
                 val, code = self._fetch_v1(entry_key)
                 if val is not None:
+                    self.last_status = f"OK (v1 HTTP {code})"
+                    self.last_error = ""
                     return val
                 if code in (401, 403):
                     # Try Cloud v2 endpoint automatically in case API key uses v2 scopes
                     val2, code2 = self._fetch_v2(entry_key)
                     if val2 is not None:
                         self._use_v2 = True
+                        self.last_status = f"OK (v2 HTTP {code2})"
+                        self.last_error = ""
                         log.info("Switched to Roblox Open Cloud DataStore v2 API")
                         return val2
-                    self._log_throttled(f"Roblox Open Cloud auth error on {entry_key}: v1={code}, v2={code2}")
+                    err = f"Auth error on {entry_key}: v1={code}, v2={code2}"
+                    self.last_status = err
+                    self.last_error = err
+                    self._log_throttled("Roblox Open Cloud " + err)
                     return None
-                self._log_throttled(f"Roblox DataStore v1 HTTP {code} on {entry_key}")
+                err = f"DataStore v1 HTTP {code} on {entry_key}"
+                self.last_status = err
+                self.last_error = err
+                self._log_throttled("Roblox " + err)
                 return None
             else:
                 val2, code2 = self._fetch_v2(entry_key)
                 if val2 is not None:
+                    self.last_status = f"OK (v2 HTTP {code2})"
+                    self.last_error = ""
                     return val2
-                self._log_throttled(f"Roblox DataStore v2 HTTP {code2} on {entry_key}")
+                err = f"DataStore v2 HTTP {code2} on {entry_key}"
+                self.last_status = err
+                self.last_error = err
+                self._log_throttled("Roblox " + err)
                 return None
         except Exception as e:
-            self._log_throttled(f"Roblox DataStore request failed ({entry_key}): {e}")
+            err = f"Request failed ({entry_key}): {e}"
+            self.last_status = err
+            self.last_error = err
+            self._log_throttled("Roblox DataStore " + err)
             return None
 
     def _log_throttled(self, msg: str) -> None:
