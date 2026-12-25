@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -58,6 +59,10 @@ MEMBERS_PATH = os.path.join(DATA_DIR, "members.json")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 
 PING_CHUNK_SIZE = 5  # Telegram notifies up to 5 mentioned users per single message
+MSK_TZ = timezone(timedelta(hours=3))
+DAILY_GAME_HOUR_MSK = 9
+DAILY_GAME_MINUTE_MSK = 0
+DAILY_GAME_WINDOW_SEC = 300  # 5-minute catch-up window after 09:00 MSK (never fires late in the day!)
 PING_COOLDOWN_SEC = 30
 INVISIBLE_MENTION_CHAR = "\u2060"  # Word Joiner: zero visual clutter, real Telegram ping!
 
@@ -698,6 +703,156 @@ class EventBroadcasterBot:
             fallback_markup=fb_kb,
             message_thread_id=message_thread_id,
         )
+
+    def _send_prepared_dashboard_to_chat(
+        self,
+        chat_id: int,
+        text: str,
+        fb_text: str,
+        kb: Dict[str, Any],
+        fb_kb: Dict[str, Any],
+        photo_id: Optional[str],
+    ) -> Dict[str, Any]:
+        if photo_id:
+            res = self.tg.send_photo(
+                chat_id,
+                photo_id,
+                caption=text,
+                reply_markup=kb,
+                fallback_caption=fb_text,
+                fallback_markup=fb_kb,
+            )
+            if res.get("ok"):
+                return res
+            code = int(res.get("error_code") or 0)
+            desc = str(res.get("description") or "").lower()
+            if not (code == 400 and any(tok in desc for tok in ("photo", "file", "media", "wrong remote", "caption"))):
+                return res
+            log.warning("Daily /game sendPhoto failed on %s (%s); falling back to text", chat_id, desc)
+
+        return self.tg.send_html(
+            chat_id,
+            text,
+            reply_markup=kb,
+            fallback_text=fb_text,
+            fallback_markup=fb_kb,
+        )
+
+    def broadcast_game_dashboard(self, force_stats: bool = True) -> Tuple[int, int]:
+        """Broadcasts the /game player dashboard card to EVERY enabled group, supergroup, and channel (ТГК)."""
+        sent_ok = 0
+        failed = 0
+        with self._broadcast_lock:
+            targets = self.targets.get_broadcast_targets()
+            if not targets:
+                log.info("Daily /game broadcast skipped: no connected groups/channels yet.")
+                return 0, 0
+
+            now_ts = int(time.time())
+            stats = self.game_stats.get_online_stats(force=force_stats)
+            online = stats.get("playing") if stats.get("ok") else None
+            eff = self.tracker.get_effective_map(now_ts)
+            upd_events = self._get_effective_update_events(force_roblox=force_stats)
+
+            text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=self.tg.custom_emoji_text_ok)
+            fb_text = format_player_dashboard(online, eff, now_ts, upd_events, use_custom_emoji=False)
+            kb = build_play_keyboard(
+                self.game_url,
+                use_custom_emoji=self.tg.custom_emoji_btn_ok,
+                include_refresh=True,
+                play_label="Играть",
+            )
+            fb_kb = build_play_keyboard(
+                self.game_url,
+                use_custom_emoji=False,
+                include_refresh=True,
+                play_label="Играть",
+            )
+            photo_id = self.settings.get_event_photo()
+
+            log.info("Broadcasting daily /game card to %d target(s)...", len(targets))
+            for t in targets:
+                cid = int(t["chat_id"])
+                res = self._send_prepared_dashboard_to_chat(cid, text, fb_text, kb, fb_kb, photo_id)
+                if res.get("ok"):
+                    sent_ok += 1
+                else:
+                    params = res.get("parameters") or {}
+                    migrated_to = params.get("migrate_to_chat_id")
+                    if migrated_to:
+                        new_cid = int(migrated_to)
+                        log.info("Chat %s migrated to supergroup %s; retrying daily /game send", cid, new_cid)
+                        self.targets.migrate_chat_id(cid, new_cid)
+                        self.members.migrate_chat_id(cid, new_cid)
+                        retry = self._send_prepared_dashboard_to_chat(new_cid, text, fb_text, kb, fb_kb, photo_id)
+                        if retry.get("ok"):
+                            sent_ok += 1
+                            time.sleep(0.06)
+                            continue
+                    failed += 1
+                    code = int(res.get("error_code") or 0)
+                    desc = str(res.get("description") or "")
+                    log.warning("Failed daily /game to '%s' (%s): [%s] %s", t.get("title"), cid, code, desc)
+                    low = desc.lower()
+                    if code in (400, 403) and any(
+                        tok in low
+                        for tok in (
+                            "forbidden",
+                            "kicked",
+                            "chat not found",
+                            "not enough rights",
+                            "need administrator rights",
+                            "not a member",
+                            "deactivated",
+                            "have no rights",
+                        )
+                    ):
+                        self.targets.mark_unavailable(cid, desc[:120])
+                time.sleep(0.06)
+        log.info("Daily /game broadcast finished: ok=%d, failed=%d", sent_ok, failed)
+        return sent_ok, failed
+
+    @staticmethod
+    def _should_fire_daily_game(now_msk: datetime, last_sent_date: str) -> Tuple[bool, str, float]:
+        """Returns (should_send_now, today_str, seconds_until_next_check)."""
+        today_str = now_msk.strftime("%Y-%m-%d")
+        target_today = now_msk.replace(
+            hour=DAILY_GAME_HOUR_MSK,
+            minute=DAILY_GAME_MINUTE_MSK,
+            second=0,
+            microsecond=0,
+        )
+        delta_sec = (now_msk - target_today).total_seconds()
+        if 0.0 <= delta_sec < DAILY_GAME_WINDOW_SEC and last_sent_date != today_str:
+            return True, today_str, 0.0
+        if delta_sec < 0.0:
+            wait_sec = -delta_sec
+        else:
+            next_target = target_today + timedelta(days=1)
+            wait_sec = (next_target - now_msk).total_seconds()
+        return False, today_str, max(1.0, wait_sec)
+
+    def _daily_game_broadcast_loop(self) -> None:
+        log.info(
+            "Daily /game scheduler started (every day at %02d:%02d MSK / UTC+3)",
+            DAILY_GAME_HOUR_MSK,
+            DAILY_GAME_MINUTE_MSK,
+        )
+        while not self._stop.is_set():
+            try:
+                now_msk = datetime.now(MSK_TZ)
+                last_date = self.settings.get_last_daily_game_date()
+                should_fire, today_str, wait_sec = self._should_fire_daily_game(now_msk, last_date)
+                if should_fire:
+                    # Mark date before sending so a mid-run restart never double-posts on the same day
+                    self.settings.set_last_daily_game_date(today_str)
+                    self.broadcast_game_dashboard(force_stats=True)
+                    self._stop.wait(5.0)
+                    continue
+                self._stop.wait(min(wait_sec, 30.0))
+            except Exception as exc:
+                log.exception("Daily /game scheduler error: %s", exc)
+                self._stop.wait(15.0)
 
     def _build_admin_panel(self, force_stats: bool = False) -> Tuple[str, Dict[str, Any]]:
         now_ts = int(time.time())
@@ -1827,6 +1982,9 @@ class EventBroadcasterBot:
 
         timer_thread = threading.Thread(target=self._timer_update_loop, daemon=True, name="live-timer")
         timer_thread.start()
+
+        daily_game_thread = threading.Thread(target=self._daily_game_broadcast_loop, daemon=True, name="daily-game-9msk")
+        daily_game_thread.start()
 
         try:
             self._telegram_loop()

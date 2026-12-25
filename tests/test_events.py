@@ -400,6 +400,85 @@ class TestIssekaiEventsBot(unittest.TestCase):
         self.assertIn("<blockquote><b>🚀 New Year Raid</b>", dash2)
         self.assertIn("Идёт сейчас", dash2)
 
+    def test_daily_9msk_game_broadcast_schedule_and_send(self) -> None:
+        msk = dt.timezone(dt.timedelta(hours=3))
+        # Before 09:00 MSK -> must wait, do not fire
+        t_before = dt.datetime(2026, 12, 26, 8, 59, 30, tzinfo=msk)
+        fire, day, wait_sec = EventBroadcasterBot._should_fire_daily_game(t_before, "")
+        self.assertFalse(fire)
+        self.assertEqual(day, "2026-12-26")
+        self.assertAlmostEqual(wait_sec, 30.0, delta=0.5)
+
+        # At 09:00:10 MSK and not sent today -> must fire!
+        t_at = dt.datetime(2026, 12, 26, 9, 0, 10, tzinfo=msk)
+        fire2, day2, _ = EventBroadcasterBot._should_fire_daily_game(t_at, "2026-12-25")
+        self.assertTrue(fire2)
+        self.assertEqual(day2, "2026-12-26")
+
+        # Already sent today -> must NOT fire again (restart dedupe)
+        fire3, _, wait_next = EventBroadcasterBot._should_fire_daily_game(t_at, "2026-12-26")
+        self.assertFalse(fire3)
+        self.assertGreater(wait_next, 23 * 3600)
+
+        # Started late in the day (18:20 MSK) -> must NOT spam immediately; waits for tomorrow 09:00 MSK
+        t_late = dt.datetime(2026, 12, 26, 18, 20, 0, tzinfo=msk)
+        fire4, _, wait_tom = EventBroadcasterBot._should_fire_daily_game(t_late, "")
+        self.assertFalse(fire4)
+        self.assertAlmostEqual(wait_tom, 14 * 3600 + 40 * 60, delta=2.0)
+
+        # Broadcast to all active non-muted chats with photo + Play button + Refresh button
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = BotSettingsStore(os.path.join(tmp, "settings.json"))
+            settings.set_event_photo("daily_photo_id")
+            settings.set_last_daily_game_date("2026-12-26")
+            self.assertEqual(
+                BotSettingsStore(os.path.join(tmp, "settings.json")).get_last_daily_game_date(),
+                "2026-12-26",
+            )
+
+            targets = TargetStore(os.path.join(tmp, "targets.json"))
+            targets.upsert_chat(-1001, "supergroup", "Main Group", None, True, "administrator", "ok")
+            targets.upsert_chat(-1002, "channel", "News Channel", "news", True, "administrator", "ok")
+            targets.upsert_chat(-1003, "supergroup", "Muted Group", None, True, "member", "ok")
+            targets.set_muted(-1003, True)
+
+            sent = []
+
+            class _MockTG:
+                custom_emoji_text_ok = False
+                custom_emoji_btn_ok = False
+
+                def send_photo(self, chat_id, photo, caption, reply_markup=None, **kw):
+                    sent.append(("sendPhoto", chat_id, photo, caption, reply_markup))
+                    return {"ok": True, "result": {"message_id": len(sent)}}
+
+                def send_html(self, chat_id, text, reply_markup=None, **kw):
+                    sent.append(("sendMessage", chat_id, text, reply_markup))
+                    return {"ok": True, "result": {"message_id": len(sent)}}
+
+            class _MockStats:
+                def get_online_stats(self, force=False):
+                    return {"ok": True, "playing": 42}
+
+                def get_roblox_events(self, force=False):
+                    return []
+
+            bot = EventBroadcasterBot.__new__(EventBroadcasterBot)
+            bot.tg = _MockTG()
+            bot.targets = targets
+            bot.state_store = EventStateStore(os.path.join(tmp, "state.json"))
+            bot.members = ChatMembersStore(os.path.join(tmp, "members.json"))
+            bot.settings = settings
+            bot.game_stats = _MockStats()
+            bot.tracker = GlobalEventTracker(bot.state_store, ds_client=None, enable_weekend_schedule=False)
+            bot.game_url = "https://www.roblox.com/games/75491047518678"
+            bot._broadcast_lock = __import__("threading").Lock()
+
+            ok_c, fail_c = bot.broadcast_game_dashboard(force_stats=True)
+            self.assertEqual((ok_c, fail_c), (2, 0))
+            self.assertEqual({s[1] for s in sent}, {-1001, -1002})
+            self.assertTrue(all(s[0] == "sendPhoto" and s[2] == "daily_photo_id" and "42 игрока" in s[3] for s in sent))
+
 
 if __name__ == "__main__":
     unittest.main()

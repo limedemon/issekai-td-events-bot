@@ -401,6 +401,16 @@ class BotSettingsStore:
     def clear_update_timer(self) -> None:
         self.set_update_timer(0, "")
 
+    def get_last_daily_game_date(self) -> str:
+        with self._lock:
+            return str(self._data.get("last_daily_game_date") or "").strip()
+
+    def set_last_daily_game_date(self, date_str: str) -> None:
+        with self._lock:
+            self._data["last_daily_game_date"] = str(date_str or "").strip()
+            self._data["updated_at"] = int(time.time())
+            self._save_unlocked()
+
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             return dict(self._data)
