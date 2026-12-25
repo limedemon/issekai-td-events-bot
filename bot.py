@@ -352,18 +352,16 @@ class TelegramClient:
                 time.sleep(min(retry_after + 0.5, 30.0))
                 continue
             if _is_custom_emoji_error(res):
-                # Seamlessly fall back to standard emoji if bot lacks Fragment/Premium custom-emoji rights
+                # Fall back to standard emoji for THIS message/chat without globally disabling custom emojis in other chats!
                 changed = False
                 if fallback_markup is not None and payload.get("reply_markup") != fallback_markup:
-                    self.custom_emoji_btn_ok = False
                     payload["reply_markup"] = fallback_markup
                     changed = True
                 if fallback_text is not None and payload.get("text") != fallback_text:
-                    self.custom_emoji_text_ok = False
                     payload["text"] = fallback_text
                     changed = True
                 if changed:
-                    log.warning("Custom emoji rejected by Telegram (%s); auto-falling back to standard emoji.", res.get("description"))
+                    log.warning("Custom emoji rejected on chat %s (%s); falling back for this message only.", chat_id, res.get("description"))
                     continue
             return res
         return {"ok": False, "error_code": 429, "description": "Rate limit exceeded"}
@@ -406,15 +404,13 @@ class TelegramClient:
             if _is_custom_emoji_error(res):
                 changed = False
                 if fallback_markup is not None and payload.get("reply_markup") != fallback_markup:
-                    self.custom_emoji_btn_ok = False
                     payload["reply_markup"] = fallback_markup
                     changed = True
                 if fallback_caption is not None and payload.get("caption") != fallback_caption:
-                    self.custom_emoji_text_ok = False
                     payload["caption"] = fallback_caption
                     changed = True
                 if changed:
-                    log.warning("Custom emoji rejected on sendPhoto (%s); falling back to standard emoji.", res.get("description"))
+                    log.warning("Custom emoji rejected on sendPhoto chat %s (%s); falling back for this message only.", chat_id, res.get("description"))
                     continue
             return res
         return {"ok": False, "error_code": 429, "description": "Rate limit exceeded"}
@@ -653,6 +649,15 @@ class EventBroadcasterBot:
         events = self._get_effective_update_events(force_roblox=force_roblox)
         return events[0] if events else None
 
+    def _get_effective_photo(self, force_roblox: bool = False) -> Optional[str]:
+        """Auto-fetches the live Roblox game thumbnail; falls back to manual admin photo only if Roblox API fails."""
+        getter = getattr(self.game_stats, "get_game_thumbnail_url", None)
+        if callable(getter):
+            live_url = getter(force=force_roblox)
+            if live_url:
+                return str(live_url)
+        return self.settings.get_event_photo()
+
     def _send_player_dashboard(
         self,
         chat_id: int,
@@ -680,7 +685,7 @@ class EventBroadcasterBot:
             play_label="Играть",
         )
 
-        photo_id = self.settings.get_event_photo()
+        photo_id = self._get_effective_photo(force_roblox=force_stats)
         if photo_id:
             res = self.tg.send_photo(
                 chat_id,
@@ -768,7 +773,7 @@ class EventBroadcasterBot:
                 include_refresh=True,
                 play_label="Играть",
             )
-            photo_id = self.settings.get_event_photo()
+            photo_id = self._get_effective_photo(force_roblox=force_stats)
 
             log.info("Broadcasting daily /game card to %d target(s)...", len(targets))
             for t in targets:
@@ -861,7 +866,7 @@ class EventBroadcasterBot:
         all_chats = self.targets.list_all()
         active_cnt = len(self.targets.get_broadcast_targets())
         live_cnt = len(self.active_msgs.list_all())
-        has_photo = bool(self.settings.get_event_photo())
+        has_photo = bool(self._get_effective_photo(force_roblox=False))
         manual_timer = self.settings.get_update_timer()
         effective_timer = self._get_effective_update_timer(force_roblox=force_stats)
         eff = self.tracker.get_effective_map(now_ts)
@@ -925,7 +930,7 @@ class EventBroadcasterBot:
         markup = build_play_keyboard(self.game_url, use_custom_emoji=self.tg.custom_emoji_btn_ok)
         fb_markup = build_play_keyboard(self.game_url, use_custom_emoji=False)
 
-        photo_id = self.settings.get_event_photo()
+        photo_id = self._get_effective_photo(force_roblox=False)
         used_photo = False
         res: Dict[str, Any] = {"ok": False}
 

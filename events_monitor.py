@@ -329,6 +329,65 @@ class RobloxGameStatsClient:
         self._session = requests.Session()
         self._online_cache: Dict[str, Any] = {"ok": False, "playing": None, "visits": None, "fetched_at": 0.0}
         self._event_cache: Dict[str, Any] = {"event": None, "fetched_at": 0.0}
+        self._thumb_cache: Dict[str, Any] = {"url": None, "fetched_at": 0.0}
+        self.thumb_cache_ttl = 900  # 15 min cache for live Roblox game thumbnail
+
+    def get_game_thumbnail_url(self, force: bool = False) -> Optional[str]:
+        """Fetches the live primary 16:9 game thumbnail URL directly from Roblox Thumbnails API (with icon fallback)."""
+        now = time.time()
+        cached_url = self._thumb_cache.get("url")
+        if not force and cached_url and (now - float(self._thumb_cache.get("fetched_at", 0.0))) < self.thumb_cache_ttl:
+            return str(cached_url)
+
+        found_url: Optional[str] = None
+        try:
+            r = self._session.get(
+                "https://thumbnails.roblox.com/v1/games/multiget/thumbnails",
+                params={
+                    "universeIds": self.universe_id,
+                    "countPerUniverse": 1,
+                    "defaults": "true",
+                    "size": "768x432",
+                    "format": "Png",
+                    "isCircular": "false",
+                },
+                timeout=8,
+            )
+            if r.status_code == 200:
+                data = (r.json() or {}).get("data") or []
+                if isinstance(data, list) and data:
+                    thumbs = data[0].get("thumbnails") or []
+                    for th in thumbs:
+                        if isinstance(th, dict) and th.get("state") == "Completed" and th.get("imageUrl"):
+                            found_url = str(th["imageUrl"]).strip()
+                            break
+        except Exception as e:
+            log.debug("Failed fetching Roblox game thumbnail: %s", e)
+
+        if not found_url:
+            try:
+                r2 = self._session.get(
+                    "https://thumbnails.roblox.com/v1/games/icons",
+                    params={
+                        "universeIds": self.universe_id,
+                        "returnPolicy": "PlaceHolder",
+                        "size": "512x512",
+                        "format": "Png",
+                        "isCircular": "false",
+                    },
+                    timeout=8,
+                )
+                if r2.status_code == 200:
+                    data2 = (r2.json() or {}).get("data") or []
+                    if isinstance(data2, list) and data2 and data2[0].get("imageUrl"):
+                        found_url = str(data2[0]["imageUrl"]).strip()
+            except Exception as e:
+                log.debug("Failed fetching Roblox game icon fallback: %s", e)
+
+        if found_url:
+            self._thumb_cache = {"url": found_url, "fetched_at": now}
+            return found_url
+        return str(cached_url) if cached_url else None
 
     def get_online_stats(self, force: bool = False) -> Dict[str, Any]:
         now = time.time()
