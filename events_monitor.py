@@ -16,23 +16,89 @@ from storage import EventStateStore
 log = logging.getLogger("issekai_events_bot.monitor")
 
 
-def get_weekend_event_schedule(now_ts: int) -> Dict[str, Tuple[float, int]]:
-    """Exact 1:1 mirror of InventoryServer.lua getWeekendEventSchedule (UTC+0):
-    - Saturday UTC (weekday == 5 in Python, wday == 7 in Lua): x2 Global Coins
-    - Sunday UTC   (weekday == 6 in Python, wday == 1 in Lua): x2 Global Luck
+# Exact 1:1 mirror of ReplicatedStorage.Shared.GlobalEventSchedule.POOL (total weight = 1000)
+RANDOM_EVENT_POOL: List[Dict[str, Any]] = [
+    {"kind": "xp",    "mult": 2,  "weight": 220, "durations_min": [30, 40, 50, 60]},  # 22.0%
+    {"kind": "coins", "mult": 2,  "weight": 220, "durations_min": [30, 40, 50, 60]},  # 22.0%
+    {"kind": "luck",  "mult": 2,  "weight": 180, "durations_min": [10, 20, 30]},      # 18.0%
+    {"kind": "xp",    "mult": 3,  "weight": 90,  "durations_min": [10, 20, 30]},      #  9.0%
+    {"kind": "coins", "mult": 3,  "weight": 90,  "durations_min": [10, 20, 30]},      #  9.0%
+    {"kind": "luck",  "mult": 3,  "weight": 70,  "durations_min": [5, 10, 15]},       #  7.0%
+    {"kind": "xp",    "mult": 5,  "weight": 35,  "durations_min": [10, 15]},          #  3.5%
+    {"kind": "coins", "mult": 5,  "weight": 35,  "durations_min": [5, 10]},           #  3.5%
+    {"kind": "luck",  "mult": 5,  "weight": 30,  "durations_min": [1, 2, 3]},         #  3.0%
+    {"kind": "xp",    "mult": 10, "weight": 12,  "durations_min": [5, 10]},           #  1.2%
+    {"kind": "coins", "mult": 10, "weight": 11,  "durations_min": [5]},               #  1.1%
+    {"kind": "luck",  "mult": 10, "weight": 7,   "durations_min": [1, 2]},            #  0.7%
+]
+_RANDOM_TOTAL_WEIGHT = 1000
+_LCG_MULT = 48271
+_LCG_MOD = 2147483647
+
+
+def get_day_auto_events(day_index: int) -> List[Dict[str, Any]]:
+    """Exact 1:1 mirror of Shared.GlobalEventSchedule.GetDayEvents(dayIndex).
+    - Saturday UTC (dow == 6): x2 Global Coins all day
+    - Sunday UTC   (dow == 0): x2 Global Luck all day
+    - Weekdays Mon–Fri (dow 1..5): 4 random global boosts in 4 x 6h windows (>= 90m gap between any two events!)
     """
-    utc_dt = dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc)
-    sec_into_day = utc_dt.hour * 3600 + utc_dt.minute * 60 + utc_dt.second
-    end_of_utc_day = now_ts + max(1, 86400 - sec_into_day)
+    day_start = day_index * 86400
+    dow = (day_index + 4) % 7  # 0=Sun, 1=Mon..5=Fri, 6=Sat
+
+    if dow == 6:
+        return [{"kind": "coins", "mult": 2.0, "start_time": day_start, "end_time": day_start + 86400, "source": "weekend"}]
+    if dow == 0:
+        return [{"kind": "luck", "mult": 2.0, "start_time": day_start, "end_time": day_start + 86400, "source": "weekend"}]
+
+    state = ((day_index * 2654435761 + 73856093) % (_LCG_MOD - 1)) + 1
+
+    def next_int() -> int:
+        nonlocal state
+        state = (state * _LCG_MULT) % _LCG_MOD
+        return state
+
+    next_int(); next_int(); next_int()
+
+    events: List[Dict[str, Any]] = []
+    for slot in range(4):
+        win_start = day_start + slot * 21600
+        start_off_min = 30 + (next_int() % 211)  # 30..240 min into each 6h window
+        roll = next_int() % _RANDOM_TOTAL_WEIGHT
+        acc = 0
+        picked = RANDOM_EVENT_POOL[0]
+        for entry in RANDOM_EVENT_POOL:
+            acc += int(entry["weight"])
+            if roll < acc:
+                picked = entry
+                break
+        durs = picked["durations_min"]
+        dur_min = int(durs[next_int() % len(durs)])
+        start_ts = win_start + start_off_min * 60
+        end_ts = start_ts + dur_min * 60
+        events.append({
+            "kind": str(picked["kind"]),
+            "mult": float(picked["mult"]),
+            "start_time": start_ts,
+            "end_time": end_ts,
+            "source": "random",
+        })
+    return events
+
+
+def get_weekend_event_schedule(now_ts: int) -> Dict[str, Tuple[float, int]]:
+    """Exact 1:1 mirror of Shared.GlobalEventSchedule.GetActiveAt(nowSec):
+    - Saturday UTC: x2 Global Coins | Sunday UTC: x2 Global Luck
+    - Weekdays Mon–Fri UTC: 4 daily random boosts (>= 1.5h gap)
+    """
+    day_index = int(now_ts) // 86400
     out: Dict[str, Tuple[float, int]] = {
         "coins": (1.0, 0),
         "luck": (1.0, 0),
         "xp": (1.0, 0),
     }
-    if utc_dt.weekday() == 5:  # Saturday UTC
-        out["coins"] = (2.0, end_of_utc_day)
-    elif utc_dt.weekday() == 6:  # Sunday UTC
-        out["luck"] = (2.0, end_of_utc_day)
+    for ev in get_day_auto_events(day_index):
+        if ev["start_time"] <= now_ts < ev["end_time"]:
+            out[ev["kind"]] = (float(ev["mult"]), int(ev["end_time"]))
     return out
 
 

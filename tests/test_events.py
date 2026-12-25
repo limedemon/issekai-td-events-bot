@@ -19,7 +19,13 @@ from bot import (
     compute_adaptive_edit_interval,
     member_can_write,
 )
-from events_monitor import GlobalEventTracker, RobloxGameStatsClient, get_weekend_event_schedule, merge_event
+from events_monitor import (
+    GlobalEventTracker,
+    RobloxGameStatsClient,
+    get_day_auto_events,
+    get_weekend_event_schedule,
+    merge_event,
+)
 from formatter import (
     EMOJI_COINS_ID,
     EMOJI_GAME_ID,
@@ -91,11 +97,50 @@ class TestIssekaiEventsBot(unittest.TestCase):
         self.assertEqual(wk_sat["coins"][0], 2.0)
         self.assertEqual(wk_sat["coins"][1] - sat, 12 * 3600)
         self.assertEqual(wk_sat["luck"][0], 1.0)
+        self.assertEqual(wk_sat["xp"][0], 1.0)
 
         sun = int(dt.datetime(2026, 12, 27, 0, 0, 0, tzinfo=dt.timezone.utc).timestamp())
         wk_sun = get_weekend_event_schedule(sun)
         self.assertEqual(wk_sun["luck"][0], 2.0)
         self.assertEqual(wk_sun["luck"][1] - sun, 24 * 3600)
+        self.assertEqual(wk_sun["coins"][0], 1.0)
+        self.assertEqual(wk_sun["xp"][0], 1.0)
+
+        # Weekday random global boosts: 4 events/day on Mon-Fri, >= 1h gap, 100% Luau PRNG parity
+        luau_ref = {
+            20815: [("xp", 2.0, 6360, 60), ("xp", 2.0, 32580, 30), ("xp", 5.0, 52320, 10), ("xp", 3.0, 79200, 10)],
+            20816: [("coins", 2.0, 9360, 50), ("xp", 2.0, 32520, 40), ("coins", 2.0, 49920, 50), ("coins", 2.0, 66960, 50)],
+            20819: [("luck", 5.0, 11400, 2), ("xp", 2.0, 25260, 40), ("luck", 3.0, 52980, 10), ("luck", 3.0, 68520, 15)],
+        }
+        for day_idx, expected in luau_ref.items():
+            evs = get_day_auto_events(day_idx)
+            self.assertEqual(len(evs), 4)
+            day0 = day_idx * 86400
+            got = [(e["kind"], e["mult"], e["start_time"] - day0, (e["end_time"] - e["start_time"]) // 60) for e in evs]
+            self.assertEqual(got, expected)
+
+        # Verify >= 3600s gap across 60 consecutive days (including midnight crossings between weekdays)
+        prev_end = None
+        for d in range(20800, 20860):
+            evs = get_day_auto_events(d)
+            dow = (d + 4) % 7
+            if dow in (1, 2, 3, 4, 5):
+                self.assertEqual(len(evs), 4)
+                for idx, e in enumerate(evs):
+                    if prev_end is not None and (idx > 0 or ((d - 1 + 4) % 7) in (1, 2, 3, 4, 5)):
+                        self.assertGreaterEqual(e["start_time"] - prev_end, 3600)
+                    prev_end = e["end_time"]
+            else:
+                self.assertEqual(len(evs), 1)
+                prev_end = evs[-1]["end_time"]
+
+        # Mid-event lookup returns the active weekday boost cleanly
+        day0_20815 = 20815 * 86400
+        wk_mid = get_weekend_event_schedule(day0_20815 + 52320 + 60)
+        self.assertEqual(wk_mid["xp"][0], 5.0)
+        self.assertEqual(wk_mid["xp"][1], day0_20815 + 52320 + 600)
+        self.assertEqual(wk_mid["coins"][0], 1.0)
+        self.assertEqual(wk_mid["luck"][0], 1.0)
 
     def test_merge_event_priority(self) -> None:
         now = 1_700_000_000
